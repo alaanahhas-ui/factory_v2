@@ -1,0 +1,203 @@
+# -*- coding: utf-8 -*-
+"""
+Searchable Combobox v2.0 — قائمة منسدلة ذكية (مع إصلاح الإغلاق)
+================================================================
+الميزات:
+- فلترة فورية أثناء الكتابة
+- فتح/إغلاق صريح (زر ▼ أو Escape)
+- لا يفتح مرة ثانية عند الضغط (إصلاح)
+- دعم العربية (RTL)
+- إرجاع ID + النص
+
+Author: Factory v3 Team
+Date: 2026-10-25
+Version: 2.0
+"""
+import tkinter as tk
+from tkinter import ttk
+
+
+class SearchableCombobox(ttk.Combobox):
+    """قائمة منسدلة قابلة للكتابة مع فلترة + إغلاق صريح"""
+
+    def __init__(self, parent, values=None, width=30, on_select=None, **kwargs):
+        kwargs.pop("state", None)
+        super().__init__(parent, width=width, state="normal", **kwargs)
+
+        self._all_items = []          # [(id, display), ...]
+        self._display_to_id = {}
+        self._id_to_display = {}
+        self._on_select_callback = on_select
+        self._suppress_filter = False
+        self._popup_open = False      # ← تتبع حالة القائمة
+
+        if values:
+            self.set_items([(v, v) for v in values])
+
+        # Bind events
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<KeyRelease>", self._on_key_release)
+        self.bind("<<ComboboxSelected>>", self._on_selected)
+        self.bind("<Return>", self._on_enter)
+        self.bind("<Escape>", self._on_escape)
+        self.bind("<Button-1>", self._on_click)
+
+    # ---------------------------------------------------------
+    # إعداد
+    # ---------------------------------------------------------
+    def set_items(self, items):
+        """items: list of (id, display)"""
+        normalized = []
+        for it in items:
+            if isinstance(it, (tuple, list)) and len(it) >= 2:
+                normalized.append((it[0], str(it[1])))
+            else:
+                normalized.append((it, str(it)))
+
+        self._all_items = normalized
+        self._display_to_id = {disp: _id for _id, disp in normalized}
+        self._id_to_display = {_id: disp for _id, disp in normalized}
+
+        self._suppress_filter = True
+        self["values"] = [disp for _, disp in normalized]
+        self._suppress_filter = False
+
+    def add_item(self, item_id, display_text):
+        self._all_items.append((item_id, str(display_text)))
+        self._display_to_id[str(display_text)] = item_id
+        self._id_to_display[item_id] = str(display_text)
+        self["values"] = [disp for _, disp in self._all_items]
+
+    def get_selected_id(self):
+        """v2.1: matches text with/without whitespace"""
+        text = self.get().strip()
+        # 1. Exact match
+        if text in self._display_to_id:
+            return self._display_to_id[text]
+        # 2. Try with trailing/leading spaces variations
+        for k, v in self._display_to_id.items():
+            if k.strip() == text:
+                return v
+        return None
+
+    def get_selected_text(self):
+        return self.get().strip()
+
+    def set_selected_id(self, item_id):
+        self._suppress_filter = True
+        self.set(self._id_to_display.get(item_id, ""))
+        self._suppress_filter = False
+
+    def clear_selection(self):
+        self._suppress_filter = True
+        self.set("")
+        self["values"] = [disp for _, disp in self._all_items]
+        self._suppress_filter = False
+
+    # ---------------------------------------------------------
+    # إغلاق صريح
+    # ---------------------------------------------------------
+    def _close_popup(self):
+        """يغلق القائمة المنسدلة بطريقة آمنة"""
+        try:
+            self.tk.call("ttk::combobox::Unpost", self._w)
+        except tk.TclError:
+            pass
+        self._popup_open = False
+
+    def _open_popup(self):
+        """يفتح القائمة المنسدلة"""
+        if self._popup_open:
+            return
+        try:
+            self.tk.call("ttk::combobox::Post", self._w)
+            self._popup_open = True
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------
+    # الأحداث
+    # ---------------------------------------------------------
+    def _on_key_release(self, event):
+        if self._suppress_filter:
+            return
+        if event.keysym in ("Up", "Down", "Left", "Right",
+                            "Return", "Escape", "Tab",
+                            "Shift_L", "Shift_R",
+                            "Control_L", "Control_R",
+                            "Alt_L", "Alt_R"):
+            return
+
+        typed = self.get().strip().lower()
+        if not typed:
+            self["values"] = [disp for _, disp in self._all_items]
+            return
+
+        filtered = [disp for _, disp in self._all_items
+                    if typed in str(disp).lower()]
+        self["values"] = filtered
+        # لا نفتح تلقائياً — المستخدم يفتح بنفسه
+
+    def _on_focus_in(self, event):
+        """عند التركيز — لا يفتح تلقائياً"""
+        pass
+
+    def _on_click(self, event):
+        """عند الضغط — يفتح/يقفل"""
+        # لا نتدخل — ttk.Combobox يتعامل مع الفتح/الإغلاق بنفسه
+        # فقط نتتبع الحالة
+        self.after(50, self._sync_state)
+
+    def _sync_state(self):
+        try:
+            current = self.tk.call("ttk::combobox::PopdownWindow", self._w)
+            if current:
+                state = self.tk.call("winfo", "ismapped", current)
+                self._popup_open = bool(state)
+        except tk.TclError:
+            self._popup_open = False
+
+    def _on_selected(self, event):
+        self["values"] = [disp for _, disp in self._all_items]
+        self._close_popup()
+        if self._on_select_callback:
+            try:
+                self._on_select_callback(self.get_selected_id())
+            except Exception as e:
+                print(f"[SearchableCombo] خطأ في on_select: {e}")
+
+    def _on_enter(self, event):
+        text = self.get().strip()
+        if text in self._display_to_id:
+            self.set(text)
+            self._close_popup()
+            if self._on_select_callback:
+                try:
+                    self._on_select_callback(self._display_to_id[text])
+                except Exception:
+                    pass
+
+    def _on_escape(self, event):
+        self["values"] = [disp for _, disp in self._all_items]
+        self._close_popup()
+        # نقل التركيز للأب (لتجنب مشاكل الإغلاق)
+        try:
+            self.parent.focus_set()
+        except tk.TclError:
+            pass
+
+
+class SearchableComboWithAdd(SearchableCombobox):
+    """Searchable + زر إضافة (Ctrl+N)"""
+    def __init__(self, parent, on_add=None, **kwargs):
+        self._on_add_callback = on_add
+        super().__init__(parent, **kwargs)
+        self.bind("<Control-n>", lambda e: self._trigger_add())
+
+    def _trigger_add(self):
+        if not self._on_add_callback:
+            return
+        result = self._on_add_callback()
+        if result and isinstance(result, (tuple, list)) and len(result) >= 2:
+            self.add_item(result[0], result[1])
+            self.set_selected_id(result[0])

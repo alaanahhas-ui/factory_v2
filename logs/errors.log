@@ -1,0 +1,84 @@
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 1: incomplete input
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 2: incomplete input
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 3: incomplete input
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 4: incomplete input
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 5: incomplete input
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 6: no such table: main.fixed_asset_categories
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 7: no such table: main.fixed_asset_categories
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 11: no such column: status
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 12: no such column: supplier_id
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 14: no such table: main.depreciation_history
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 15: no such table: main.depreciation_history
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 16: no such table: main.depreciation_history
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 17: no such table: main.depreciation_history
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 18: no such table: main.asset_transfers
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 19: no such table: main.asset_transfers
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 20: no such table: main.asset_transfers
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 21: no such table: main.asset_disposal
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 22: no such table: main.asset_disposal
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 23: no such table: main.asset_disposal
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 24: no such table: main.asset_disposal
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 29: no such table: main.fixed_asset_categories
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 30: cannot commit - no transaction is active
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 31: incomplete input
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 32: cannot commit - no transaction is active
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 33: incomplete input
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 34: cannot commit - no transaction is active
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:87 - جملة 35: no such table: fixed_asset_categories
+2026-11-01 18:23:52 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:164 - فشل التطبيق
+2026-11-01 18:24:18 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:65 - خطأ في التنفيذ: no such column: status
+Traceback (most recent call last):
+  File "D:\factory_v2\script\05_apply_fixed_assets_schema.py", line 54, in execute_sql
+    cursor.executescript(sql)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^
+sqlite3.OperationalError: no such column: status
+2026-11-01 18:24:18 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:137 - فشل التطبيق
+2026-11-01 18:25:13 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:65 - خطأ في التنفيذ: no such column: supplier_id
+Traceback (most recent call last):
+  File "D:\factory_v2\script\05_apply_fixed_assets_schema.py", line 54, in execute_sql
+    cursor.executescript(sql)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^
+sqlite3.OperationalError: no such column: supplier_id
+2026-11-01 18:25:13 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:137 - فشل التطبيق
+2026-11-01 18:25:24 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:65 - خطأ في التنفيذ: no such column: supplier_id
+Traceback (most recent call last):
+  File "D:\factory_v2\script\05_apply_fixed_assets_schema.py", line 54, in execute_sql
+    cursor.executescript(sql)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^
+sqlite3.OperationalError: no such column: supplier_id
+2026-11-01 18:25:24 - apply_fixed_assets - ERROR - 05_apply_fixed_assets_schema.py:137 - فشل التطبيق
+2026-11-19 20:46:46 - factory_main - ERROR - main.py:33 - خطأ في تشغيل التطبيق: [WinError 233] No process is on the other end of the pipe
+Traceback (most recent call last):
+  File "C:\Users\DELL\AppData\Local\Python\pythoncore-3.14-64\Lib\tkinter\__init__.py", line 2114, in __call__
+    return self.func(*args)
+           ~~~~~~~~~^^^^^^^
+  File "D:\factory_v2\modules\login.py", line 71, in <lambda>
+    self.bind("<Return>", lambda e: self._login())
+                                    ~~~~~~~~~~~^^
+  File "D:\factory_v2\modules\login.py", line 108, in _login
+    app.mainloop()
+    ~~~~~~~~~~~~^^
+  File "C:\Users\DELL\AppData\Local\Python\pythoncore-3.14-64\Lib\tkinter\__init__.py", line 1625, in mainloop
+    self.tk.mainloop(n)
+    ~~~~~~~~~~~~~~~~^^^
+KeyboardInterrupt
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\factory_v2\main.py", line 30, in main
+    app.mainloop()
+    ~~~~~~~~~~~~^^
+  File "C:\Users\DELL\AppData\Local\Python\pythoncore-3.14-64\Lib\tkinter\__init__.py", line 1625, in mainloop
+    self.tk.mainloop(n)
+    ~~~~~~~~~~~~~~~~^^^
+  File "C:\Users\DELL\AppData\Local\Python\pythoncore-3.14-64\Lib\tkinter\__init__.py", line 2118, in __call__
+    self.widget._report_exception()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\DELL\AppData\Local\Python\pythoncore-3.14-64\Lib\tkinter\__init__.py", line 1823, in _report_exception
+    root.report_callback_exception(exc, val, tb)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "C:\Users\DELL\AppData\Local\Python\pythoncore-3.14-64\Lib\tkinter\__init__.py", line 2583, in report_callback_exception
+    print("Exception in Tkinter callback", file=sys.stderr)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [WinError 233] No process is on the other end of the pipe
