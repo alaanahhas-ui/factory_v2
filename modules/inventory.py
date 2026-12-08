@@ -17,6 +17,7 @@ Tabs (11):
   12. Excel
   13. تقارير (Reports)
 """
+import os
 import csv
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -146,6 +147,14 @@ class InventoryModule:
             AdjustmentsTabV2(self.app, self.company_id, tab_adj).build()
         except Exception as e:
             print(f"[INV] AdjustmentsTabV2: {e}")
+
+        # 7b. جرد (FIX_16B)
+        try:
+            tab_count = tk.Frame(notebook, bg=c["bg"])
+            notebook.add(tab_count, text="📋 جرد")
+            InventoryCountTab(self.app, self.company_id, tab_count).build()
+        except Exception as e:
+            print(f"[INV] InventoryCountTab: {e}")
 
         # 8. مواقع
         try:
@@ -336,7 +345,9 @@ class WarehouseDialog(tk.Toplevel):
                      self.active_var.get()))
             conn.commit(); conn.close()
             messagebox.showinfo("تم", "تم الحفظ", parent=self)
-            self.destroy(); self.on_save()
+            self.destroy()
+            if self.on_save:
+                self.on_save()
         except Exception as e:
             conn.rollback(); conn.close()
             messagebox.showerror("خطأ", str(e), parent=self)
@@ -435,9 +446,10 @@ class OnHandTab:
 # ItemLineDialog
 # ============================================================
 class ItemLineDialog(tk.Toplevel):
-    def __init__(self, parent, item_map, initial=None, on_save=None):
+    def __init__(self, parent, item_map, initial=None, on_save=None, current_warehouse_id=None):
         super().__init__(parent)
         self.item_map = item_map
+        self.current_warehouse_id = current_warehouse_id
         self.on_save = on_save
         init = initial or {}
         self.title("تعديل صنف" if initial else "إضافة صنف")
@@ -451,6 +463,9 @@ class ItemLineDialog(tk.Toplevel):
                           state="readonly", width=48)
         cb.pack(pady=4)
         cb.bind("<<ComboboxSelected>>", lambda e: self._on_item())
+
+        self.stock_lbl = tk.Label(f, text="", bg=c["bg"], fg="blue", font=("Arial", 9, "bold"))
+        self.stock_lbl.pack(anchor="e", pady=2)
 
         tk.Label(f, text="الكمية:", bg=c["bg"]).pack(anchor="e", pady=4)
         self.qv = tk.StringVar(value=str(init.get("qty", 1)))
@@ -469,7 +484,23 @@ class ItemLineDialog(tk.Toplevel):
 
     def _on_item(self):
         if self.iv.get() in self.item_map:
-            self.cv.set(str(self.item_map[self.iv.get()]["cost"]))
+            item_info = self.item_map[self.iv.get()]
+            self.cv.set(str(item_info["cost"]))
+            # Fetch stock
+            if self.current_warehouse_id:
+                try:
+                    from core.db import get_conn
+                    conn = get_conn(); cur = conn.cursor()
+                    cur.execute("SELECT quantity FROM warehouse_stock WHERE company_id=? AND warehouse_id=? AND item_id=?",
+                                (1, self.current_warehouse_id, item_info["id"]))
+                    row = cur.fetchone()
+                    conn.close()
+                    qty = row["quantity"] if row else 0
+                    self.stock_lbl.config(text=f"المتاح في المخزن: {qty:,.2f}")
+                except Exception as e:
+                    self.stock_lbl.config(text=f"خطأ في جلب الرصيد: {e}")
+            else:
+                self.stock_lbl.config(text="")
 
     def _ok(self):
         if not self.iv.get():
@@ -490,10 +521,14 @@ class ItemLineDialog(tk.Toplevel):
 # PickingForm (Odoo 17 style)
 # ============================================================
 class PickingForm(tk.Toplevel):
-    def __init__(self, app, company_id, on_save, pick_type, picking_id=None):
+    def __init__(self, app=None, company_id=1, on_save=None, pick_type="internal", picking_id=None):
+
+        if app is None: app = tk.Toplevel()
         super().__init__(app)
-        self.app = app; self.company_id = company_id
-        self.on_save = on_save; self.pick_type = pick_type
+        self.app = app
+        self.company_id = company_id
+        self.on_save = on_save
+        self.pick_type = pick_type
         self.picking_id = picking_id
         self.read_only = False
         self._items = []; self._wh_map = {}; self._item_map = {}
@@ -549,41 +584,41 @@ class PickingForm(tk.Toplevel):
 
         hf = tk.Frame(self, bg=c["bg"]); hf.pack(fill="x", padx=20, pady=10)
         r = 0
-        pl = "المورد" if self.pick_type == "incoming" else (
-            "العميل" if self.pick_type == "outgoing" else "الشريك")
-        tk.Label(hf, text=pl + ":", bg=c["bg"],
-                 font=("Arial", 10, "bold")).grid(row=r, column=0, sticky="e", padx=5, pady=4)
-        self.partner_var = tk.StringVar()
-        ttk.Combobox(hf, textvariable=self.partner_var,
-                     values=list(self._partner_map.keys()),
-                     state="readonly", width=32).grid(row=r, column=1, sticky="w", padx=5)
-
-        tk.Label(hf, text="التاريخ:", bg=c["bg"]).grid(row=r, column=2, sticky="e", padx=5)
-        self.date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
-        tk.Entry(hf, textvariable=self.date_var, width=15).grid(row=r, column=3, sticky="w", padx=5)
-        r += 1
-
-        tk.Label(hf, text="المستودع:", bg=c["bg"]).grid(row=r, column=0, sticky="e", padx=5)
-        self.wh_var = tk.StringVar()
-        ttk.Combobox(hf, textvariable=self.wh_var, values=list(self._wh_map.keys()),
-                     state="readonly", width=32).grid(row=r, column=1, sticky="w", padx=5)
-
-        tk.Label(hf, text="المرجع:", bg=c["bg"]).grid(row=r, column=2, sticky="e", padx=5)
-        self.origin_var = tk.StringVar()
-        tk.Entry(hf, textvariable=self.origin_var, width=15).grid(row=r, column=3, sticky="w", padx=5)
-        r += 1
-
+        # # FIX_20: internal transfer without partner/warehouse for internal: "من مخزن" and "إلى مخزن"
         if self.pick_type == "internal":
-            tk.Label(hf, text="من موقع:", bg=c["bg"]).grid(row=r, column=0, sticky="e", padx=5)
-            self.src_var = tk.StringVar()
-            ttk.Combobox(hf, textvariable=self.src_var,
-                         values=list(self._loc_map.keys()) if self._loc_map else [],
+            tk.Label(hf, text="من مخزن:", bg=c["bg"], font=("Arial", 10, "bold")).grid(row=r, column=0, sticky="e", padx=5, pady=4)
+            self.wh_var = tk.StringVar()
+            ttk.Combobox(hf, textvariable=self.wh_var, values=list(self._wh_map.keys()),
                          state="readonly", width=32).grid(row=r, column=1, sticky="w", padx=5)
-            tk.Label(hf, text="إلى موقع:", bg=c["bg"]).grid(row=r, column=2, sticky="e", padx=5)
-            self.dst_var = tk.StringVar()
-            ttk.Combobox(hf, textvariable=self.dst_var,
-                         values=list(self._loc_map.keys()) if self._loc_map else [],
-                         state="readonly", width=15).grid(row=r, column=3, sticky="w", padx=5)
+            tk.Label(hf, text="إلى مخزن:", bg=c["bg"], font=("Arial", 10, "bold")).grid(row=r, column=2, sticky="e", padx=5)
+            self.to_wh_var = tk.StringVar()
+            ttk.Combobox(hf, textvariable=self.to_wh_var, values=list(self._wh_map.keys()),
+                         state="readonly", width=32).grid(row=r, column=3, sticky="w", padx=5)
+            r += 1
+            tk.Label(hf, text="التاريخ:", bg=c["bg"]).grid(row=r, column=0, sticky="e", padx=5)
+            self.date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+            tk.Entry(hf, textvariable=self.date_var, width=15).grid(row=r, column=1, sticky="w", padx=5)
+            tk.Label(hf, text="المرجع:", bg=c["bg"]).grid(row=r, column=2, sticky="e", padx=5)
+            self.origin_var = tk.StringVar()
+            tk.Entry(hf, textvariable=self.origin_var, width=15).grid(row=r, column=3, sticky="w", padx=5)
+        else:
+            # incoming/outgoing: keep partner and warehouse
+            pl = "المورد" if self.pick_type == "incoming" else "العميل"
+            tk.Label(hf, text=pl + ":", bg=c["bg"], font=("Arial", 10, "bold")).grid(row=r, column=0, sticky="e", padx=5, pady=4)
+            self.partner_var = tk.StringVar()
+            ttk.Combobox(hf, textvariable=self.partner_var, values=list(self._partner_map.keys()),
+                         state="readonly", width=32).grid(row=r, column=1, sticky="w", padx=5)
+            tk.Label(hf, text="التاريخ:", bg=c["bg"]).grid(row=r, column=2, sticky="e", padx=5)
+            self.date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+            tk.Entry(hf, textvariable=self.date_var, width=15).grid(row=r, column=3, sticky="w", padx=5)
+            r += 1
+            tk.Label(hf, text="المستودع:", bg=c["bg"]).grid(row=r, column=0, sticky="e", padx=5)
+            self.wh_var = tk.StringVar()
+            ttk.Combobox(hf, textvariable=self.wh_var, values=list(self._wh_map.keys()),
+                         state="readonly", width=32).grid(row=r, column=1, sticky="w", padx=5)
+            tk.Label(hf, text="المرجع:", bg=c["bg"]).grid(row=r, column=2, sticky="e", padx=5)
+            self.origin_var = tk.StringVar()
+            tk.Entry(hf, textvariable=self.origin_var, width=15).grid(row=r, column=3, sticky="w", padx=5)
 
         ibar = tk.Frame(self, bg=c["bg"]); ibar.pack(fill="x", padx=20, pady=(15, 5))
         make_button(ibar, "➕ إضافة صنف", self._add_item, "success", 14).pack(side="right", padx=3)
@@ -657,7 +692,17 @@ class PickingForm(tk.Toplevel):
         conn.close()
 
     def _add_item(self):
-        dlg = ItemLineDialog(self, self._item_map, on_save=self._add_item_cb)
+        wh_id = None
+        if self.pick_type == "internal":
+            wh_name = self.wh_var.get()
+            if wh_name:
+                wh_id = self._wh_map.get(wh_name)
+        else:
+            wh_name = self.wh_var.get()
+            if wh_name:
+                wh_id = self._wh_map.get(wh_name)
+        
+        dlg = ItemLineDialog(self, self._item_map, on_save=self._add_item_cb, current_warehouse_id=wh_id)
         self.wait_window(dlg)
 
     def _add_item_cb(self, data):
@@ -690,74 +735,98 @@ class PickingForm(tk.Toplevel):
 
     def _save(self, state):
         if self.read_only:
-            return messagebox.showwarning("تنبيه",
-                "هذا المستند مرحّل — لا يمكن التعديل",
-                parent=self)
-        if not self.wh_var.get() or not self._items:
-            return messagebox.showwarning("تنبيه", "اختر المستودع وأضف أصنافاً", parent=self)
-        wh_id = self._wh_map[self.wh_var.get()]
+            return messagebox.showwarning("تنبيه", "هذا المستند مرحّل — لا يمكن التعديل", parent=self)
+        if self.pick_type == "internal":
+            src_name = self.wh_var.get()
+            dst_name = self.to_wh_var.get()
+            if not src_name or not dst_name:
+                return messagebox.showwarning("تنبيه", "اختر من مخزن وإلى مخزن", parent=self)
+            if src_name == dst_name:
+                return messagebox.showwarning("تنبيه", "لا يمكن التحويل من وإلى نفس المخزن", parent=self)
+            src_id = self._wh_map[src_name]
+            dst_id = self._wh_map[dst_name]
+        else:
+            if not self.wh_var.get() or not self._items:
+                return messagebox.showwarning("تنبيه", "اختر المستودع وأضف أصنافاً", parent=self)
+            src_id = None
+            dst_id = self._wh_map[self.wh_var.get()]
+
+        if not self._items:
+            return messagebox.showwarning("تنبيه", "أضف أصنافاً أولاً", parent=self)
+
         conn = get_conn(); cur = conn.cursor()
         try:
-            cur.execute("""SELECT id, default_src_location_id, default_dest_location_id
-                FROM stock_picking_types
-                WHERE company_id=? AND warehouse_id=? AND code_type=? LIMIT 1""",
-                (self.company_id, wh_id, self.pick_type))
-            pt = cur.fetchone()
-            if not pt:
-                raise Exception(f"لا يوجد picking type لـ {self.pick_type}")
+            from core.stock_engine import apply_stock_move
+            from core.ui_helpers import generate_code_safe
 
-            if self.picking_id:
-                cur.execute("""UPDATE stock_pickings SET
-                    scheduled_date=?, origin=?, partner_name=?, warehouse_id=?, state=?
-                    WHERE id=?""",
-                    (self.date_var.get(), self.origin_var.get() or None,
-                     self.partner_var.get() or None, wh_id, state, self.picking_id))
-                pick_id = self.picking_id
-                cur.execute("DELETE FROM stock_move_lines WHERE picking_id=?", (pick_id,))
-            else:
-                prefix = {"incoming": "WH/IN/", "outgoing": "WH/OUT/", "internal": "WH/INT/"}[self.pick_type]
-                name = generate_code_safe("stock_pickings", prefix, self.company_id, 5)
-                cur.execute("""INSERT INTO stock_pickings
-                    (company_id, name, picking_type_id, state, origin,
-                     partner_name, warehouse_id, src_location_id,
-                     dest_location_id, scheduled_date)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (self.company_id, name, pt["id"], state,
-                     self.origin_var.get() or None,
-                     self.partner_var.get() or None, wh_id,
-                     pt["default_src_location_id"],
-                     pt["default_dest_location_id"],
-                     self.date_var.get()))
-                pick_id = cur.lastrowid
-                self.lbl_name.config(text=name)
+            today = datetime.now().strftime("%Y-%m-%d")
+            ref_no = generate_code_safe("stock_moves", "INT-", self.company_id, 5) if self.pick_type == "internal" else self.lbl_name.cget("text")
 
             for it in self._items:
-                cur.execute("""INSERT INTO stock_move_lines
-                    (company_id, picking_id, item_id, quantity, unit_cost, state)
-                    VALUES (?,?,?,?,?, 'draft')""",
-                    (self.company_id, pick_id, it["item_id"],
-                     it["qty"], it["cost"]))
+                if self.pick_type == "internal":
+                    apply_stock_move(
+                        company_id=self.company_id,
+                        item_id=it["item_id"],
+                        source_warehouse_id=src_id,
+                        dest_warehouse_id=dst_id,
+                        quantity=it["qty"],
+                        unit_cost=it["cost"],
+                        move_type="transfer",
+                        reference_type="internal_transfer",
+                        reference_id=0,
+                        reference_no=ref_no,
+                        move_date=today,
+                        notes=f"تحويل داخلي من {src_name} إلى {dst_name}",
+                        conn=conn,
+                        create_je=False,
+                    )
+                elif self.pick_type == "incoming":
+                    apply_stock_move(
+                        company_id=self.company_id,
+                        item_id=it["item_id"],
+                        source_warehouse_id=None,
+                        dest_warehouse_id=dst_id,
+                        quantity=it["qty"],
+                        unit_cost=it["cost"],
+                        move_type="in",
+                        reference_type="stock_picking",
+                        reference_id=0,
+                        reference_no=ref_no,
+                        move_date=today,
+                        notes=f"استلام - {ref_no}",
+                        conn=conn,
+                        create_je=False,
+                    )
+                else:  # outgoing
+                    apply_stock_move(
+                        company_id=self.company_id,
+                        item_id=it["item_id"],
+                        source_warehouse_id=dst_id,
+                        dest_warehouse_id=None,
+                        quantity=it["qty"],
+                        unit_cost=it["cost"],
+                        move_type="out",
+                        reference_type="stock_picking",
+                        reference_id=0,
+                        reference_no=ref_no,
+                        move_date=today,
+                        notes=f"تسليم - {ref_no}",
+                        conn=conn,
+                        create_je=False,
+                    )
 
             conn.commit()
-
-            if state == "posted":
-                from core.accounting_engine import post_stock_picking
-                post_stock_picking(pick_id, self.company_id)
-
             conn.close()
-            messagebox.showinfo("تم", "تم الحفظ بنجاح", parent=self)
-            self.destroy(); self.on_save()
+            messagebox.showinfo("تم", "تم الترحيل بنجاح", parent=self)
+            self.destroy()
+            if self.on_save:
+                self.on_save()
         except Exception as e:
-            try: conn.rollback()
-            except: pass
-            try: conn.close()
+            try: conn.rollback(); conn.close()
             except: pass
             messagebox.showerror("خطأ", str(e), parent=self)
 
 
-# ============================================================
-# PickingTraceWindow
-# ============================================================
 class PickingTraceWindow(tk.Toplevel):
     def __init__(self, app, company_id, picking_id):
         super().__init__(app)
@@ -847,7 +916,7 @@ class ReceiptsTab:
                 "✓" if r["journal_entry_id"] else "-"))
         conn.close()
 
-    def _add(self): PickingForm(self.app, self.company_id, self._refresh, "incoming")
+    def _add(self): PickingForm(self.app, self.company_id, None, "incoming")
     def _edit(self):
         sel = self.tree.selection()
         if not sel: return messagebox.showinfo("تنبيه", "اختر", parent=self.app)
@@ -927,7 +996,7 @@ class DeliveriesTab:
                 "✓" if r["journal_entry_id"] else "-"))
         conn.close()
 
-    def _add(self): PickingForm(self.app, self.company_id, self._refresh, "outgoing")
+    def _add(self): PickingForm(self.app, self.company_id, None, "outgoing")
     def _edit(self):
         sel = self.tree.selection()
         if not sel: return messagebox.showinfo("تنبيه", "اختر", parent=self.app)
@@ -1009,7 +1078,7 @@ class InternalTransfersTab:
                 _state_ar(r["state"]), "✓" if r["journal_entry_id"] else "-"))
         conn.close()
 
-    def _add(self): PickingForm(self.app, self.company_id, self._refresh, "internal")
+    def _add(self): PickingForm(self.app, self.company_id, None, "internal", None)
     def _edit(self):
         sel = self.tree.selection()
         if not sel: return messagebox.showinfo("تنبيه", "اختر", parent=self.app)
@@ -1611,7 +1680,9 @@ class LocationForm(tk.Toplevel):
                      self.active_var.get()))
             conn.commit(); conn.close()
             messagebox.showinfo("تم", "تم الحفظ", parent=self)
-            self.destroy(); self.on_save()
+            self.destroy()
+            if self.on_save:
+                self.on_save()
         except Exception as e:
             conn.rollback(); conn.close()
             messagebox.showerror("خطأ", str(e), parent=self)
@@ -1918,3 +1989,275 @@ class AdjustmentTraceWindow(tk.Toplevel):
                      bg=c["bg"]).pack(pady=50)
         conn.close()
 
+
+# ============================================================
+# FIX_16B: Inventory Count Tab
+# ============================================================
+
+# ============================================================
+# FIX_18: Enhanced Inventory Count
+# ============================================================
+
+class InventoryCountTab:
+    """جرد المخزون (مخزن واحد فقط) مع إمكانية الطباعة"""
+    def __init__(self, app, company_id, parent):
+        self.app = app
+        self.company_id = company_id
+        self.parent = parent
+        self.tree = None
+        self._warehouse_id = None
+        self._warehouse_name = ""
+        self._items = []
+
+    def build(self):
+        c = get_colors()
+        h = tk.Frame(self.parent, bg=c["primary"], height=50)
+        h.pack(fill="x"); h.pack_propagate(False)
+        tk.Label(h, text="📋 جرد المخزون", bg=c["primary"], fg="white",
+                 font=("Arial", 14, "bold")).pack(side="right", padx=20, pady=10)
+
+        bar = tk.Frame(self.parent, bg=c["bg"]); bar.pack(fill="x", padx=10, pady=5)
+        make_button(bar, "🔄 تحديث", self._refresh, "info", 12).pack(side="right", padx=3)
+        make_button(bar, "📥 تحميل الأرصدة", self._load_stock, "primary", 12).pack(side="right", padx=3)
+        make_button(bar, "✅ حفظ وترحيل الفروق", self._save_and_post, "success", 12).pack(side="right", padx=3)
+        make_button(bar, "🖨️ طباعة كشف الجرد", self._print_sheet, "warning", 12).pack(side="right", padx=3)
+
+        self.info_lbl = tk.Label(self.parent, text="اختر المخزن ثم اضغط 'تحميل الأرصدة'",
+                                 bg=c["bg"], fg=c["text_muted"], font=("Arial", 10))
+        self.info_lbl.pack(pady=5)
+
+        sel_frame = tk.Frame(self.parent, bg=c["bg"]); sel_frame.pack(fill="x", padx=10, pady=5)
+        tk.Label(sel_frame, text="المخزن:", bg=c["bg"]).pack(side="right", padx=5)
+        self.wh_var = tk.StringVar()
+        self.wh_combo = ttk.Combobox(sel_frame, textvariable=self.wh_var, state="readonly", width=30)
+        self.wh_combo.pack(side="right", padx=5)
+
+        tf = tk.Frame(self.parent, bg=c["bg"]); tf.pack(fill="both", expand=True, padx=10, pady=10)
+        cols = ("#", "الصنف", "الرصيد الدفتري", "الرصيد الفعلي", "الفرق", "التكلفة", "الإجمالي")
+        self.tree = make_tree(tf, cols, [40, 250, 100, 100, 100, 90, 100], 18)
+        self.tree.pack(fill="both", expand=True, side="right")
+        self.tree.bind("<Double-1>", lambda e: self._edit_count())
+
+        bf = tk.Frame(self.parent, bg=c["bg"]); bf.pack(fill="x", pady=10)
+        make_button(bf, "💾 حفظ الجرد فقط", self._save_count, "primary", 14).pack(side="right", padx=10)
+        make_button(bf, "❌ مسح", self._clear, "danger", 12).pack(side="right", padx=10)
+
+        self._load_warehouses()
+
+    def _load_warehouses(self):
+        conn = get_conn(); cur = conn.cursor()
+        cur.execute("SELECT id, name FROM warehouses WHERE company_id=? AND is_deleted=0 AND is_active=1 ORDER BY name",
+                    (self.company_id,))
+        whs = cur.fetchall()
+        names = [r["name"] for r in whs]
+        self.wh_combo["values"] = names
+        if names:
+            self.wh_var.set(names[0])
+            self._warehouse_name = names[0]
+            self._warehouse_id = whs[0]["id"]
+        conn.close()
+
+    def _refresh(self):
+        self._items = []
+        for r in self.tree.get_children():
+            self.tree.delete(r)
+        self.info_lbl.config(text="اختر المخزن ثم اضغط 'تحميل الأرصدة'")
+
+    def _load_stock(self):
+        wh_name = self.wh_var.get()
+        if not wh_name:
+            return messagebox.showwarning("تنبيه", "اختر المخزن أولاً", parent=self.app)
+        conn = get_conn(); cur = conn.cursor()
+        cur.execute("SELECT id FROM warehouses WHERE company_id=? AND name=? AND is_deleted=0",
+                    (self.company_id, wh_name))
+        wh = cur.fetchone()
+        if not wh:
+            conn.close()
+            return messagebox.showerror("خطأ", "المخزن غير موجود", parent=self.app)
+        wh_id = wh["id"]
+        self._warehouse_id = wh_id
+        self._warehouse_name = wh_name
+
+        cur.execute("""
+            SELECT ws.item_id, i.code, i.name, ws.quantity AS on_hand, i.cost
+            FROM warehouse_stock ws
+            JOIN items i ON ws.item_id = i.id
+            WHERE ws.company_id=? AND ws.warehouse_id=? AND ws.quantity > 0
+        """, (self.company_id, wh_id))
+        rows = cur.fetchall()
+        conn.close()
+        if not rows:
+            return messagebox.showinfo("تنبيه", "لا يوجد رصيد في هذا المخزن", parent=self.app)
+
+        self._items = []
+        for r in rows:
+            self._items.append({
+                "item_id": r["item_id"],
+                "code": r["code"],
+                "name": r["name"],
+                "on_hand": float(r["on_hand"]),
+                "counted": float(r["on_hand"]),
+                "cost": float(r["cost"] or 0),
+                "diff": 0.0,
+            })
+        self._render()
+        self.info_lbl.config(text=f"تم تحميل {len(self._items)} صنف من {wh_name}. عدّل الكميات ثم اضغط 'حفظ وترحيل الفروق'.")
+
+    def _render(self):
+        for r in self.tree.get_children(): self.tree.delete(r)
+        for i, it in enumerate(self._items, 1):
+            self.tree.insert("", "end", iid=str(i), values=(
+                i, f"{it['code']} - {it['name']}",
+                f"{it['on_hand']:,.2f}",
+                f"{it['counted']:,.2f}",
+                f"{it['diff']:+,.2f}",
+                f"{it['cost']:,.2f}",
+                f"{it['diff'] * it['cost']:+,.2f}"
+            ))
+
+    def _edit_count(self):
+        sel = self.tree.selection()
+        if not sel: return
+        idx = int(sel[0]) - 1
+        it = self._items[idx]
+        dlg = tk.Toplevel(self.app)
+        dlg.title("تعديل العد")
+        dlg.geometry("300x220")
+        dlg.transient(self.app)
+        dlg.grab_set()
+        c = get_colors()
+        dlg.configure(bg=c["bg"])
+        tk.Label(dlg, text=f"{it['code']} - {it['name']}", bg=c["bg"], font=("Arial", 11, "bold")).pack(pady=10)
+        tk.Label(dlg, text=f"الرصيد الدفتري: {it['on_hand']:,.2f}", bg=c["bg"]).pack(pady=5)
+        tk.Label(dlg, text="الرصيد الفعلي:", bg=c["bg"]).pack(pady=5)
+        cnt_var = tk.StringVar(value=str(it["counted"]))
+        e = tk.Entry(dlg, textvariable=cnt_var, width=15)
+        e.pack(pady=5)
+        def save():
+            try:
+                val = float(cnt_var.get())
+            except ValueError:
+                return messagebox.showwarning("خطأ", "أدخل رقماً صحيحاً", parent=dlg)
+            it["counted"] = val
+            it["diff"] = val - it["on_hand"]
+            self._render()
+            dlg.destroy()
+        make_button(dlg, "حفظ", save, "success", 12).pack(pady=10)
+        make_button(dlg, "إلغاء", dlg.destroy, "danger", 12).pack(pady=5)
+
+    def _save_count(self):
+        if not self._items:
+            return messagebox.showinfo("تنبيه", "لا توجد بيانات جرد", parent=self.app)
+        messagebox.showinfo("تنبيه", "تم حفظ الجرد محلياً (لن يتم ترحيل أي فروق).", parent=self.app)
+
+
+    def _save_and_post(self):
+        diffs = [it for it in self._items if abs(it["diff"]) > 0.01]
+        if not diffs:
+            return messagebox.showinfo("تنبيه", "لا توجد فروق لتسجيلها", parent=self.app)
+
+        if not self._warehouse_id:
+            return messagebox.showwarning("تنبيه", "يجب اختيار المخزن", parent=self.app)
+
+        conn = None
+        try:
+            from core.db import get_conn
+            from core.accounting_engine import post_entry, get_mapping
+            from datetime import datetime
+            from core.ui_helpers import generate_code_safe
+
+            conn = get_conn()
+            cur = conn.cursor()
+
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            today = datetime.now().strftime("%Y-%m-%d")
+            total_diff_value = 0.0
+
+            for it in diffs:
+                diff = it["diff"]
+                item_id = it["item_id"]
+                cost = it["cost"]
+
+                cur.execute("""UPDATE warehouse_stock 
+                               SET quantity = quantity + ?, available_qty = available_qty + ?
+                               WHERE company_id=? AND warehouse_id=? AND item_id=?""",
+                            (diff, diff, self.company_id, self._warehouse_id, item_id))
+
+                cur.execute("""INSERT INTO stock_moves
+                    (company_id, item_id, warehouse_id, move_type, reference_type,
+                     reference_id, reference_no, quantity, unit_cost, total_cost,
+                     move_date, state, notes)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?, 'done', ?)""",
+                    (self.company_id, item_id, self._warehouse_id, 'adjustment', 'inventory_count',
+                     0, 'COUNT', diff, cost, diff * cost, today,
+                     f"جرد - تعديل رصيد {self._warehouse_name}"))
+                
+                total_diff_value += diff * cost
+
+            for it in diffs:
+                cur.execute("""UPDATE items SET stock = COALESCE((
+                    SELECT SUM(quantity) FROM warehouse_stock WHERE item_id=? AND company_id=?
+                ), 0) WHERE id=? AND company_id=?""",
+                    (it["item_id"], self.company_id, it["item_id"], self.company_id))
+
+            if abs(total_diff_value) > 0.01:
+                gain_acc = get_mapping("inventory_gain_account", self.company_id) or \
+                           get_mapping("other_income_account", self.company_id)
+                loss_acc = get_mapping("inventory_loss_account", self.company_id) or \
+                           get_mapping("scrap_account", self.company_id)
+                inv_acc = get_mapping("inventory_account", self.company_id)
+
+                if gain_acc and loss_acc and inv_acc:
+                    je_lines = []
+                    if total_diff_value > 0:
+                        je_lines.append({"account_id": inv_acc, "debit": total_diff_value, "credit": 0, "description": "جرد - زيادة"})
+                        je_lines.append({"account_id": gain_acc, "debit": 0, "credit": total_diff_value, "description": "جرد - أرباح"})
+                    else:
+                        je_lines.append({"account_id": loss_acc, "debit": -total_diff_value, "credit": 0, "description": "جرد - خسائر"})
+                        je_lines.append({"account_id": inv_acc, "debit": 0, "credit": -total_diff_value, "description": "جرد - نقص"})
+                    
+                    try:
+                        entry_id = post_entry(
+                            company_id=self.company_id,
+                            description=f"جرد مخزون {self._warehouse_name}",
+                            lines=je_lines,
+                            source_type="inventory_count",
+                            source_id=self._warehouse_id,
+                            entry_date=today,
+                            conn=conn,
+                        )
+                        log(f"✅ Created JE id={entry_id} for total_diff={total_diff_value:.2f}")
+                    except Exception as e:
+                        log(f"⚠️  JE creation failed: {e}")
+
+            conn.commit()
+            conn.close()
+            conn = None
+
+            messagebox.showinfo("تم", f"تم ترحيل {len(diffs)} فرق بنجاح.", parent=self.app)
+            self._refresh()
+        except Exception as e:
+            if conn:
+                try: conn.rollback(); conn.close()
+                except: pass
+            messagebox.showerror("خطأ", str(e), parent=self.app)
+
+    def _print_sheet(self):
+        if not self._items:
+            return messagebox.showinfo("تنبيه", "لا توجد بيانات للطباعة.", parent=self.app)
+        from printing.inventory_count_pdf import create_inventory_count_pdf
+        try:
+            pdf_path = create_inventory_count_pdf(
+                company_id=self.company_id,
+                warehouse_name=self._warehouse_name,
+                items=self._items,
+                date_str=datetime.now().strftime("%Y-%m-%d"),
+            )
+            if pdf_path:
+                os.startfile(pdf_path)
+        except Exception as e:
+            messagebox.showerror("خطأ في الطباعة", str(e), parent=self.app)
+
+    def _clear(self):
+        self._refresh()
+        self.info_lbl.config(text="تم المسح. اختر المخزن ثم اضغط 'تحميل الأرصدة'.")

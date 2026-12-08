@@ -184,7 +184,11 @@ class PurchaseInvoicesTab:
                     if po:
                         cur.execute("SELECT item_id, quantity FROM purchase_invoice_lines WHERE invoice_id=?", (iid,))
                         for line in cur.fetchall():
-                            cur.execute("UPDATE purchase_order_lines SET qty_invoiced = COALESCE(qty_invoiced, 0) + ? WHERE order_id=? AND item_id=?", (line["quantity"], po["id"], line["item_id"]))
+                            # FIX_17: Match by item_id, but only update the first matching line to avoid double-counting
+                            cur.execute("SELECT id FROM purchase_order_lines WHERE order_id=? AND item_id=? LIMIT 1", (po["id"], line["item_id"]))
+                            _pol = cur.fetchone()
+                            if _pol:
+                                cur.execute("UPDATE purchase_order_lines SET qty_invoiced = COALESCE(qty_invoiced, 0) + ? WHERE id=?", (line["quantity"], _pol["id"]))
                         
                         # Update PO status to done if fully matched
                         cur.execute("SELECT SUM(quantity) as tq, SUM(qty_received) as tr, SUM(qty_invoiced) as ti FROM purchase_order_lines WHERE order_id=?", (po["id"],))

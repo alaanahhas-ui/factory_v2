@@ -26,6 +26,25 @@ def create_delivery_from_order(order_id, company_id):
         if order["receipt_id"]:
             raise Exception(f"يوجد إذن تسليم بالفعل (ID={order['receipt_id']})")
 
+        # # FIX_13B_1: reject if draft delivery exists
+        cur.execute("""
+            SELECT rn.id, rn.note_no, rn.status
+            FROM receipt_notes rn
+            WHERE rn.company_id = ?
+              AND rn.partner_id = ?
+              AND rn.notes LIKE ?
+              AND rn.status IN ('draft', 'confirmed', 'posted')
+              AND rn.is_deleted = 0
+            ORDER BY rn.id DESC LIMIT 1
+        """, (company_id, order["partner_id"], "%" + order['order_no'] + "%"))
+        _existing = cur.fetchone()
+        if _existing:
+            raise Exception(
+                "يوجد إذن تسليم مسجل لهذا الأمر بالفعل "
+                "(" + _existing['note_no'] + " - " + _existing['status'] + "). "
+                "افتحه للتعديل بدلاً من إنشاء جديد."
+            )
+
         cur.execute("SELECT * FROM sales_order_lines WHERE order_id=? AND quantity > qty_delivered ORDER BY line_no", (order_id,))
         lines = cur.fetchall()
         if not lines:
@@ -81,6 +100,24 @@ def create_invoice_from_order(order_id, company_id):
         if order["state"] != "sale":
             raise Exception("يجب تأكيد أمر البيع أولاً")
 
+        # # FIX_13B_2: reject duplicate invoice
+        cur.execute("""
+            SELECT id, invoice_no, status
+            FROM sales_invoices
+            WHERE company_id = ?
+              AND origin = ?
+              AND status IN ('draft', 'confirmed', 'posted')
+              AND COALESCE(is_deleted, 0) = 0
+            ORDER BY id DESC LIMIT 1
+        """, (company_id, order["order_no"]))
+        _existing_inv = cur.fetchone()
+        if _existing_inv:
+            raise Exception(
+                "يوجد فاتورة مسجلة لهذا الأمر بالفعل "
+                "(" + _existing_inv['invoice_no'] + " - " + _existing_inv['status'] + "). "
+                "افتحها للتعديل بدلاً من إنشاء فاتورة جديدة."
+            )
+
         cur.execute("SELECT * FROM sales_order_lines WHERE order_id=? AND quantity > qty_invoiced ORDER BY line_no", (order_id,))
         lines = cur.fetchall()
         if not lines:
@@ -104,8 +141,23 @@ def create_invoice_from_order(order_id, company_id):
         ))
         invoice_id = cur.lastrowid
 
+        # # FIX_13C: copy serial_nos from receipt_note_lines
+        _receipt_id = order["receipt_id"]
+        _receipt_serial_map = {}
+        if _receipt_id:
+            cur.execute("""
+                SELECT item_id, serial_nos
+                FROM receipt_note_lines
+                WHERE note_id = ? AND serial_nos IS NOT NULL AND serial_nos != ''
+            """, (_receipt_id,))
+            for _rs in cur.fetchall():
+                _receipt_serial_map[_rs["item_id"]] = _rs["serial_nos"]
+
         for idx, l in enumerate(lines, 1):
             invoice_qty = float(l["quantity"]) - float(l["qty_invoiced"] or 0)
+            _serial_nos = l["serial_nos"] or ""
+            if not _serial_nos and l["item_id"] in _receipt_serial_map:
+                _serial_nos = _receipt_serial_map[l["item_id"]]
             cur.execute("""
                 INSERT INTO sales_invoice_lines
                 (invoice_id, line_no, item_id, description, quantity,
@@ -116,7 +168,7 @@ def create_invoice_from_order(order_id, company_id):
                 invoice_id, idx, l["item_id"], l["description"] or "", invoice_qty,
                 l["uom_id"], l["unit_price"], l["discount_percent"] or 0, l["tax_id"],
                 l["tax_ids_json"], l["tax_amount"] or 0, l["price_total"] or 0,
-                l["serial_nos"], l["is_vat_inclusive"] or 0, l["analytic_account_id"],
+                _serial_nos, l["is_vat_inclusive"] or 0, l["analytic_account_id"],
             ))
             
             # Update qty_invoiced in SO lines
