@@ -173,28 +173,6 @@ class PurchaseInvoicesTab:
         try: 
             post_purchase_invoice(iid, self.company_id)
             
-            # [3-Way Match] Update PO Quantities & Status
-            try:
-                conn = get_conn(); cur = conn.cursor()
-                cur.execute("SELECT origin FROM purchase_invoices WHERE id=?", (iid,))
-                r = cur.fetchone()
-                if r and r["origin"]:
-                    cur.execute("SELECT id FROM purchase_orders WHERE order_no=?", (r["origin"],))
-                    po = cur.fetchone()
-                    if po:
-                        cur.execute("SELECT item_id, quantity FROM purchase_invoice_lines WHERE invoice_id=?", (iid,))
-                        for line in cur.fetchall():
-                            cur.execute("UPDATE purchase_order_lines SET qty_invoiced = COALESCE(qty_invoiced, 0) + ? WHERE order_id=? AND item_id=?", (line["quantity"], po["id"], line["item_id"]))
-                        
-                        # Update PO status to done if fully matched
-                        cur.execute("SELECT SUM(quantity) as tq, SUM(qty_received) as tr, SUM(qty_invoiced) as ti FROM purchase_order_lines WHERE order_id=?", (po["id"],))
-                        agg = cur.fetchone()
-                        if agg and agg["tq"] > 0 and agg["tr"] >= agg["tq"] - 0.01 and agg["ti"] >= agg["tq"] - 0.01:
-                            cur.execute("UPDATE purchase_orders SET state='done' WHERE id=?", (po["id"],))
-                        conn.commit()
-            except Exception: pass
-            finally: conn.close()
-            
             messagebox.showinfo("تم", "تم الترحيل", parent=self.app); self._refresh()
         except Exception as e: messagebox.showerror("خطأ", str(e), parent=self.app)
 
@@ -480,22 +458,6 @@ class ReceiptsTab:
         try:
             from core.accounting_engine import post_purchase_receipt
             post_purchase_receipt(iid, self.company_id)
-            
-            # [3-Way Match] Update PO Quantities
-            try:
-                conn = get_conn(); cur = conn.cursor()
-                cur.execute("SELECT reference FROM purchase_receipts WHERE id=?", (iid,))
-                r = cur.fetchone()
-                if r and r["reference"]:
-                    cur.execute("SELECT id FROM purchase_orders WHERE order_no=?", (r["reference"],))
-                    po = cur.fetchone()
-                    if po:
-                        cur.execute("SELECT item_id, quantity FROM purchase_receipt_lines WHERE receipt_id=?", (iid,))
-                        for line in cur.fetchall():
-                            cur.execute("UPDATE purchase_order_lines SET qty_received = COALESCE(qty_received, 0) + ? WHERE order_id=? AND item_id=?", (line["quantity"], po["id"], line["item_id"]))
-                        conn.commit()
-            except Exception: pass
-            finally: conn.close()
             
             messagebox.showinfo("تم", "تم الترحيل بنجاح", parent=self.app); self._refresh()
         except Exception as e: messagebox.showerror("خطأ في الترحيل", str(e), parent=self.app)

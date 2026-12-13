@@ -1053,9 +1053,9 @@ class ReceiptNoteLineDialog(tk.Toplevel):
         except Exception:
             wh_id = None
 
-        picker = SerialPickerDialog(
-            self, item_id, self._initial_serial_nos, self._on_serials_selected)
-        picker._wh_id = wh_id
+        SerialPickerDialog(
+            self, item_id, self._initial_serial_nos, self._on_serials_selected,
+            warehouse_id=wh_id)
 
     def _on_serials_selected(self, serials):
         self._initial_serial_nos = serials
@@ -1133,7 +1133,8 @@ class ReceiptNoteLineDialog(tk.Toplevel):
 # DIALOG: اختيار السيريالات
 # ============================================================
 class SerialPickerDialog(tk.Toplevel):
-    def __init__(self, parent, item_id, initial_serials, on_save):
+    def __init__(self, parent, item_id, initial_serials, on_save,
+                 warehouse_id=None):
         super().__init__(parent)
         self.parent = parent
         self.item_id = item_id
@@ -1142,7 +1143,7 @@ class SerialPickerDialog(tk.Toplevel):
 
         self.initial_serials = set(initial_serials)
         self.all_available = []
-        self._wh_id = None
+        self._wh_id = warehouse_id
 
         c = get_colors()
         self.title("اختيار السيريالات")
@@ -1204,15 +1205,15 @@ class SerialPickerDialog(tk.Toplevel):
             cur.execute("""
                 SELECT id, serial_no, status, warehouse_id FROM item_serials
                 WHERE company_id=? AND item_id=? AND is_deleted=0
-                  AND status IN ('in_stock', 'reserved')
-                  AND (warehouse_id=? OR warehouse_id IS NULL)
+                  AND status='in_stock'
+                  AND warehouse_id=?
                 ORDER BY serial_no
             """, (self.company_id, self.item_id, wh_id))
         else:
             cur.execute("""
                 SELECT id, serial_no, status, warehouse_id FROM item_serials
                 WHERE company_id=? AND item_id=? AND is_deleted=0
-                  AND status IN ('in_stock', 'reserved')
+                  AND status='in_stock'
                 ORDER BY serial_no
             """, (self.company_id, self.item_id))
         self.all_available = [dict(r) for r in cur.fetchall()]

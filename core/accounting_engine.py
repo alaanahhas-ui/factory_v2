@@ -512,7 +512,10 @@ def reverse_entry(entry_id, reason="عكس قيد", company_id=1):
     conn = get_conn()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT * FROM journal_entries WHERE id=?", (entry_id,))
+        cur.execute(
+            "SELECT * FROM journal_entries WHERE id=? AND company_id=?",
+            (entry_id, company_id),
+        )
         h = cur.fetchone()
         if not h:
             raise Exception("القيد غير موجود")
@@ -523,55 +526,68 @@ def reverse_entry(entry_id, reason="عكس قيد", company_id=1):
 
         cur.execute("SELECT * FROM journal_lines WHERE entry_id=?", (entry_id,))
         lines = cur.fetchall()
-    finally:
-        conn.close()
 
-    rev_lines = []
-    for l in lines:
-        rev_lines.append({
-            "account_id": l["account_id"],
-            "partner_id": l["partner_id"],
-            "debit": _d(l["credit"]),
-            "credit": _d(l["debit"]),
-            "description": f"عكس: {l['description'] or ''}",
-        })
+        rev_lines = []
+        for l in lines:
+            rev_lines.append({
+                "account_id": l["account_id"],
+                "partner_id": l["partner_id"],
+                "debit": _d(l["credit"]),
+                "credit": _d(l["debit"]),
+                "description": f"عكس: {l['description'] or ''}",
+            })
 
-    rev_id = post_entry(company_id, f"عكس {h['entry_no']}", rev_lines,
-                        source_type="reversal", source_id=entry_id,
-                        entry_date=_today())
+        rev_id = post_entry(
+            company_id, f"عكس {h['entry_no']}", rev_lines,
+            source_type="reversal", source_id=entry_id,
+            entry_date=_today(), conn=conn,
+        )
 
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
         cur.execute("""
             UPDATE journal_entries
             SET status='reversed', reversed_entry_id=?, reversal_reason=?,
                 updated_at=CURRENT_TIMESTAMP
-            WHERE id=?
-        """, (rev_id, reason, entry_id))
+            WHERE id=? AND company_id=? AND status='posted'
+        """, (rev_id, reason, entry_id, company_id))
+        if cur.rowcount != 1:
+            raise Exception("تغيرت حالة القيد أثناء عملية العكس")
         
         # إذا كان القيد المعكوس هو قيد إهلاك أصل، نحذف السجل ونعدل قيمة الأصل
         if h["source_type"] == "asset_depreciation" and h["source_id"]:
             asset_id = h["source_id"]
-            cur.execute("DELETE FROM depreciation_history WHERE journal_entry_id=?", (entry_id,))
+            cur.execute(
+                "DELETE FROM depreciation_history WHERE journal_entry_id=? AND company_id=?",
+                (entry_id, company_id),
+            )
             
-            cur.execute("SELECT SUM(amount) FROM depreciation_history WHERE asset_id=?", (asset_id,))
+            cur.execute(
+                "SELECT SUM(amount) FROM depreciation_history WHERE asset_id=? AND company_id=?",
+                (asset_id, company_id),
+            )
             total_dep = cur.fetchone()[0] or 0
-            cur.execute("SELECT purchase_value FROM fixed_assets WHERE id=?", (asset_id,))
-            purchase_val = cur.fetchone()[0] or 0
+            cur.execute(
+                "SELECT purchase_value FROM fixed_assets WHERE id=? AND company_id=?",
+                (asset_id, company_id),
+            )
+            asset = cur.fetchone()
+            if not asset:
+                raise Exception("الأصل المرتبط بقيد الإهلاك غير موجود")
+            purchase_val = asset[0] or 0
             book_val = purchase_val - total_dep
             
-            cur.execute("UPDATE fixed_assets SET total_depreciated=?, current_book_value=? WHERE id=?", 
-                        (total_dep, book_val, asset_id))
+            cur.execute(
+                "UPDATE fixed_assets SET total_depreciated=?, current_book_value=? "
+                "WHERE id=? AND company_id=?",
+                (total_dep, book_val, asset_id, company_id),
+            )
                         
         conn.commit()
+        return rev_id
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-
-    return rev_id
 
 
 # ============================================================
@@ -616,6 +632,22 @@ def post_sales_invoice(invoice_id, company_id=1):
         lines = cur.fetchall()
         if not lines:
             raise Exception("لا توجد سطور")
+        has_receipt = bool(_row_get(inv, "receipt_id", None))
+        if not has_receipt:
+            for line in lines:
+                item_id = _row_get(line, "item_id")
+                if not item_id:
+                    continue
+                cur.execute("""
+                    SELECT has_serial FROM items
+                    WHERE id=? AND company_id=?
+                """, (item_id, company_id))
+                item = cur.fetchone()
+                if item and item["has_serial"]:
+                    raise ValueError(
+                        "Serialized products must be issued through a delivery "
+                        "note with their serials selected."
+                    )
 
         total_untaxed = 0.0
         total_gross = 0.0
@@ -711,7 +743,6 @@ def post_sales_invoice(invoice_id, company_id=1):
                                    conn=conn)
 
         # COGS is now handled automatically by stock_engine.apply_stock_move
-        has_receipt = bool(_row_get(inv, "receipt_id", None))
         # if total_cost > 0.01 and not has_receipt:
         #     _cogs_je = [{"account_id": cogs_acc, "debit": total_cost, "credit": 0,
         #                  "description": "تكلفة مبيعات"}]
@@ -774,15 +805,6 @@ def post_sales_invoice(invoice_id, company_id=1):
                 print(f"[AUTO] فشل ترحيل التحصيل: {e}")
 
         _update_payment_state_sales(cur, invoice_id)
-
-        # سيريالات
-        for l in lines:
-            serials = _row_get(l, "serial_nos", None)
-            if serials:
-                for s in _split_serials(serials):
-                    cur.execute("UPDATE item_serials SET status='sold', sales_invoice_id=? "
-                                "WHERE company_id=? AND serial_no=?",
-                                (invoice_id, company_id, s))
 
         conn.commit()
         return main_entry_id
@@ -877,7 +899,7 @@ def post_sales_return(return_id, company_id=1):
             for l in lines:
                 qty = _d(_row_get(l, "quantity"))
                 if qty > 0:
-                    apply_stock_move(company_id=company_id, item_id=l["item_id"], source_warehouse_id=None, dest_warehouse_id=_wh_id, quantity=qty, unit_cost=_d(_row_get(l, "cost_price")), move_type="in", reference_type="sales_return", reference_id=return_id, reference_no=ret["return_no"], move_date=ret["return_date"], notes=f"مرتجع بيع", conn=conn)
+                    apply_stock_move(company_id=company_id, item_id=l["item_id"], source_warehouse_id=None, dest_warehouse_id=_wh_id, quantity=qty, unit_cost=_d(_row_get(l, "cost_price")), move_type="in", reference_type="sales_return", reference_id=return_id, reference_no=ret["return_no"], move_date=ret["return_date"], notes=f"مرتجع بيع", conn=conn, create_je=False)
 
         cur.execute("UPDATE partners SET balance = COALESCE(balance, 0) - ? WHERE id=?", (net_ar, ret["partner_id"]))
         cur.execute("UPDATE sales_returns SET status='posted', journal_entry_id=?, total_before_tax=?, total_tax=?, total_amount=? WHERE id=?", (main_entry_id, total_untaxed, sum(tax_totals.values()), net_ar, return_id))
@@ -888,6 +910,132 @@ def post_sales_return(return_id, company_id=1):
         raise
     finally:
         conn.close()
+
+
+def _purchase_order_id_for_reference(cur, company_id, reference):
+    if not reference:
+        return None
+    cur.execute("""
+        SELECT id FROM purchase_orders
+        WHERE company_id=? AND order_no=? AND COALESCE(is_deleted,0)=0
+    """, (company_id, str(reference).strip()))
+    row = cur.fetchone()
+    return row["id"] if row else None
+
+
+def _purchase_order_id_for_invoice(cur, company_id, invoice):
+    receipt_id = _row_get(invoice, "receipt_id", None)
+    if receipt_id:
+        cur.execute("""
+            SELECT purchase_order_id, reference FROM purchase_receipts
+            WHERE id=? AND company_id=? AND is_deleted=0
+        """, (receipt_id, company_id))
+        receipt = cur.fetchone()
+        if not receipt:
+            raise Exception("إيصال الشراء المرتبط بالفاتورة غير موجود في الشركة")
+        if receipt["purchase_order_id"]:
+            cur.execute("""
+                SELECT id FROM purchase_orders
+                WHERE id=? AND company_id=? AND COALESCE(is_deleted,0)=0
+            """, (receipt["purchase_order_id"], company_id))
+            order = cur.fetchone()
+            if not order:
+                raise Exception("أمر الشراء المرتبط بإيصال الفاتورة غير موجود في الشركة")
+            return order["id"]
+        linked_id = _purchase_order_id_for_reference(
+            cur, company_id, receipt["reference"])
+        if linked_id:
+            return linked_id
+    return _purchase_order_id_for_reference(
+        cur, company_id, _row_get(invoice, "origin", None))
+
+
+def _purchase_order_id_for_receipt(cur, company_id, receipt):
+    order_id = _row_get(receipt, "purchase_order_id", None)
+    if order_id:
+        cur.execute("""
+            SELECT id FROM purchase_orders
+            WHERE id=? AND company_id=? AND COALESCE(is_deleted,0)=0
+        """, (order_id, company_id))
+        order = cur.fetchone()
+        if not order:
+            raise Exception("أمر الشراء المرتبط بالاستلام غير موجود في الشركة")
+        return order["id"]
+    return _purchase_order_id_for_reference(
+        cur, company_id, _row_get(receipt, "reference", None))
+
+
+def _update_purchase_order_quantities(
+    cur, company_id, order_id, source_lines, quantity_column,
+    require_received=False,
+):
+    if quantity_column not in ("qty_received", "qty_invoiced"):
+        raise ValueError(f"Unsupported purchase order quantity: {quantity_column}")
+    cur.execute("""
+        SELECT id FROM purchase_orders
+        WHERE id=? AND company_id=? AND COALESCE(is_deleted,0)=0
+    """, (order_id, company_id))
+    if not cur.fetchone():
+        raise Exception("Purchase order does not belong to this company")
+
+    cur.execute("""
+        SELECT id, item_id, quantity,
+               COALESCE(qty_received,0) AS qty_received,
+               COALESCE(qty_invoiced,0) AS qty_invoiced
+        FROM purchase_order_lines
+        WHERE order_id=?
+        ORDER BY COALESCE(line_no,0), id
+    """, (order_id,))
+    order_lines = cur.fetchall()
+    quantities = {}
+    for line in source_lines:
+        item_id = line["item_id"]
+        quantity = _d(line["quantity"])
+        if quantity < 0:
+            raise Exception("لا يمكن ربط كمية سالبة بأمر شراء")
+        quantities[item_id] = quantities.get(item_id, 0.0) + quantity
+
+    for item_id, quantity in quantities.items():
+        remaining = quantity
+        matches = [line for line in order_lines if line["item_id"] == item_id]
+        for line in matches:
+            current = _d(line[quantity_column])
+            ordered_remaining = max(_d(line["quantity"]) - current, 0.0)
+            if require_received and quantity_column == "qty_invoiced":
+                received_remaining = max(
+                    _d(line["qty_received"]) - current, 0.0)
+                ordered_remaining = min(ordered_remaining, received_remaining)
+            applied = min(remaining, ordered_remaining)
+            if applied > 0.000001:
+                cur.execute(
+                    f"UPDATE purchase_order_lines "
+                    f"SET {quantity_column}=COALESCE({quantity_column},0)+? "
+                    "WHERE id=?",
+                    (applied, line["id"]),
+                )
+                remaining -= applied
+            if remaining <= 0.000001:
+                break
+        if remaining > 0.000001:
+            raise Exception(
+                f"كمية الصنف {item_id} تتجاوز الكمية المتبقية في أمر الشراء "
+                f"({remaining:.2f} زيادة)"
+            )
+
+    cur.execute("""
+        SELECT COALESCE(SUM(quantity),0) AS ordered,
+               COALESCE(SUM(qty_received),0) AS received,
+               COALESCE(SUM(qty_invoiced),0) AS invoiced
+        FROM purchase_order_lines WHERE order_id=?
+    """, (order_id,))
+    totals = cur.fetchone()
+    if (totals and totals["ordered"] > 0
+            and totals["received"] >= totals["ordered"] - 0.01
+            and totals["invoiced"] >= totals["ordered"] - 0.01):
+        cur.execute("""
+            UPDATE purchase_orders SET state='done'
+            WHERE id=? AND company_id=?
+        """, (order_id, company_id))
 
 
 def post_purchase_invoice(invoice_id, company_id=1):
@@ -936,6 +1084,16 @@ def post_purchase_invoice(invoice_id, company_id=1):
         sup = cur.fetchone()
         ap_acc = sup["account_id"] if sup and sup["account_id"] else get_mapping("ap_account", company_id)
 
+        receipt_id = _row_get(inv, "receipt_id", None)
+        if receipt_id:
+            cur.execute("""
+                SELECT status FROM purchase_receipts
+                WHERE id=? AND company_id=? AND is_deleted=0
+            """, (receipt_id, company_id))
+            receipt = cur.fetchone()
+            if not receipt or receipt["status"] != "posted":
+                raise Exception("يجب ترحيل استلام المشتريات قبل فاتورته")
+
         desc = f"فاتورة شراء {inv['invoice_no']} - {inv['invoice_date']}"
         payment_type = (inv["payment_type"] or "credit").lower()
 
@@ -950,8 +1108,10 @@ def post_purchase_invoice(invoice_id, company_id=1):
         je_lines = []
 
         # [Script 80] Dr Inventory OR GRNI per line
-        has_receipt = bool(_row_get(inv, "receipt_id", None))
+        has_receipt = bool(receipt_id)
         grni_acc = get_mapping("grni_account", company_id) or get_mapping("stock_input_account", company_id)
+        if has_receipt and not grni_acc:
+            raise Exception("لا يوجد حساب GRNI / Stock Input لفاتورة استلام مرحّلة")
         
         for l in lines:
             _taxes = _load_taxes(cur, _get_line_tax_ids(l))
@@ -1007,6 +1167,7 @@ def post_purchase_invoice(invoice_id, company_id=1):
 
         # ── [v13] المصروفات الإضافية — تُضاف للمخزون ──
         extra_amt = _d(_row_get(inv, "extra_expenses", 0))
+        landed_unit_cost_by_line = {}
         if extra_amt > 0.01:
             exp_bearer = _row_get(inv, "expense_bearer", "company") or "company"
             exp_pay_type = _row_get(inv, "expenses_payment_type", "cash") or "cash"
@@ -1046,15 +1207,30 @@ def post_purchase_invoice(invoice_id, company_id=1):
                         
                     if share > 0.01:
                         cost_increase = share / qty
+                        landed_unit_cost_by_line[l["id"]] = cost_increase
                         # Update item cost (for average/standard)
-                        cur.execute("UPDATE items SET cost = cost + ? WHERE id=?", (cost_increase, l["item_id"]))
+                        cur.execute(
+                            "UPDATE items SET cost = cost + ? "
+                            "WHERE id=? AND company_id=?",
+                            (cost_increase, l["item_id"], company_id),
+                        )
                         
-                        # Add Valuation Layer for the extra value
-                        cur.execute("""
-                            INSERT INTO stock_valuation_layer 
-                            (company_id, item_id, stock_move_id, quantity, unit_cost, value, remaining_qty, remaining_value, description)
-                            VALUES (?, ?, NULL, 0, ?, ?, 0, ?, ?)
-                        """, (company_id, l["item_id"], cost_increase, share, share, f"Landed Cost - {desc}"))
+                        # Direct invoices have not created their stock layer yet;
+                        # linked receipts need a separate adjustment until their
+                        # consumed/remaining quantities can be revalued precisely.
+                        if receipt_id:
+                            cur.execute("""
+                                INSERT INTO stock_valuation_layer
+                                (company_id, item_id, stock_move_id, quantity,
+                                 unit_cost, value, remaining_qty, remaining_value,
+                                 description, source_type, source_id, valuation_date)
+                                VALUES (?, ?, NULL, 0, ?, ?, 0, ?, ?,
+                                        'landed_cost', ?, ?)
+                            """, (
+                                company_id, l["item_id"], cost_increase, share,
+                                share, f"Landed Cost - {desc}", invoice_id,
+                                inv["invoice_date"],
+                            ))
 
         # Stock
         if not _row_get(inv, "receipt_id", None) and inv["warehouse_id"]:
@@ -1064,11 +1240,15 @@ def post_purchase_invoice(invoice_id, company_id=1):
                     apply_stock_move(
                         company_id=company_id, item_id=l["item_id"],
                         source_warehouse_id=None, dest_warehouse_id=inv["warehouse_id"],
-                        quantity=qty, unit_cost=_d(_row_get(l, "unit_price")),
+                        quantity=qty,
+                        unit_cost=(
+                            _d(_row_get(l, "unit_price"))
+                            + _d(landed_unit_cost_by_line.get(l["id"], 0))
+                        ),
                         move_type="in", reference_type="purchase_invoice",
                         reference_id=invoice_id, reference_no=inv["invoice_no"],
                         move_date=inv["invoice_date"],
-                        notes=f"فاتورة شراء", conn=conn,
+                        notes=f"فاتورة شراء", conn=conn, create_je=False,
                     )
 
         if payment_type != "cash":
@@ -1084,6 +1264,12 @@ def post_purchase_invoice(invoice_id, company_id=1):
         """, (main_entry_id, total_untaxed, sum(tax_totals.values()), total_gross, invoice_id))
 
         _update_payment_state_purchase(cur, invoice_id)
+        po_id = _purchase_order_id_for_invoice(cur, company_id, inv)
+        if po_id:
+            _update_purchase_order_quantities(
+                cur, company_id, po_id, lines, "qty_invoiced",
+                require_received=has_receipt,
+            )
 
         conn.commit()
         return main_entry_id
@@ -1220,7 +1406,7 @@ def post_purchase_return(return_id, company_id=1):
                 tax_totals[key] = tax_totals.get(key, 0.0) + br["amount"]
 
         inv_acc, _ = _get_account_or_fallback(cur, "inventory_account", None, company_id)
-        grni_acc = get_mapping("grni_account", company_id) or get_mapping("ap_account", company_id)
+        grni_acc = get_mapping("grni_account", company_id) or get_mapping("stock_input_account", company_id)
         cur.execute("SELECT account_id FROM partners WHERE id=?", (ret["partner_id"],))
         sup = cur.fetchone()
         ap_acc = sup["account_id"] if sup and sup["account_id"] else get_mapping("ap_account", company_id)
@@ -1237,11 +1423,39 @@ def post_purchase_return(return_id, company_id=1):
         if wh_tax > 0.01: je_lines.append({"account_id": get_mapping("withholding_account", company_id), "partner_id": ret["partner_id"], "debit": wh_tax, "credit": 0, "description": f"ضريبة استقطاع - {desc}"})
         
         # Credit Inventory (or GRNI)
+        if _row_get(ret, "invoice_id") and not grni_acc:
+            raise Exception("لا يوجد حساب GRNI / Stock Input لمرتجع فاتورة مشتريات")
         ret_inv_acc = grni_acc if _row_get(ret, "invoice_id") else inv_acc
         if total_untaxed > 0.01: je_lines.append({"account_id": ret_inv_acc, "debit": 0, "credit": total_untaxed, "description": f"مخزون مرتجع - {desc}"})
         
         if vat_tax > 0.01: je_lines.append({"account_id": get_mapping("vat_input_account", company_id), "debit": 0, "credit": vat_tax, "description": f"ضريبة مدخلات - {desc}"})
         if table_tax > 0.01: je_lines.append({"account_id": get_mapping("table_tax_account", company_id), "debit": 0, "credit": table_tax, "description": f"ضريبة جدول - {desc}"})
+
+        from core.stock_engine import apply_stock_move
+        _wh_id = ret["warehouse_id"]
+        fifo_return_value = 0.0
+        for line in lines:
+            qty = _d(_row_get(line, "quantity"))
+            if qty < 0:
+                raise Exception("كمية مرتجع الشراء لا يمكن أن تكون سالبة")
+            if qty <= 0:
+                continue
+            if not _wh_id:
+                raise Exception("مرتجع الشراء يحتاج إلى مخزن مصدر")
+            fifo_return_value += _d(apply_stock_move(
+                company_id=company_id, item_id=line["item_id"],
+                source_warehouse_id=_wh_id, dest_warehouse_id=None,
+                quantity=qty, unit_cost=_d(_row_get(line, "unit_price")),
+                move_type="out", reference_type="purchase_return",
+                reference_id=return_id, reference_no=ret["return_no"],
+                move_date=ret["return_date"], notes="مرتجع شراء",
+                conn=conn, create_je=False,
+            ))
+        if abs(fifo_return_value - total_untaxed) > 0.01:
+            raise Exception(
+                "قيمة مرتجع الشراء لا تطابق تكلفة FIFO للمخزون. "
+                "تم إلغاء الترحيل لعدم ضبط حساب فروق سعر المشتريات."
+            )
 
         main_entry_id = post_entry(company_id=company_id, description=desc, lines=je_lines, source_type="purchase_return", source_id=return_id, entry_date=ret["return_date"], conn=conn)
 
@@ -1258,14 +1472,6 @@ def post_purchase_return(return_id, company_id=1):
         #             _ret_je.append({"account_id": _line_acc, "debit": 0, "credit": _calc["base_amount"], "description": "خصم مخزون", "analytic_account_id": _ana})
         #     post_entry(company_id, f"تكلفة مرتجع شراء - {desc}", _ret_je, "purchase_return_cost", return_id, ret["return_date"], conn=conn)
 
-        from core.stock_engine import apply_stock_move
-        _wh_id = ret["warehouse_id"]
-        if _wh_id:
-            for l in lines:
-                qty = _d(_row_get(l, "quantity"))
-                if qty > 0:
-                    apply_stock_move(company_id=company_id, item_id=l["item_id"], source_warehouse_id=_wh_id, dest_warehouse_id=None, quantity=qty, unit_cost=_d(_row_get(l, "unit_price")), move_type="out", reference_type="purchase_return", reference_id=return_id, reference_no=ret["return_no"], move_date=ret["return_date"], notes=f"مرتجع شراء", conn=conn)
-
         cur.execute("UPDATE partners SET balance = COALESCE(balance, 0) - ? WHERE id=?", (net_ap, ret["partner_id"]))
         cur.execute("UPDATE purchase_returns SET status='posted', journal_entry_id=?, untaxed_amount=?, tax_amount=?, net_amount=? WHERE id=?", (main_entry_id, total_untaxed, sum(tax_totals.values()), net_ap, return_id))
         conn.commit()
@@ -1275,6 +1481,23 @@ def post_purchase_return(return_id, company_id=1):
         raise
     finally:
         conn.close()
+
+
+def _validate_delivery_serial(cur, company_id, item_id, warehouse_id, serial_no):
+    cur.execute("""
+        SELECT id, item_id, status, warehouse_id FROM item_serials
+        WHERE company_id=? AND serial_no=? AND is_deleted=0
+    """, (company_id, serial_no))
+    serial = cur.fetchone()
+    if not serial:
+        raise ValueError(f"السيريال '{serial_no}' غير موجود")
+    if serial["item_id"] != item_id:
+        raise ValueError(f"السيريال '{serial_no}' لا يخص الصنف المحدد")
+    if serial["warehouse_id"] != warehouse_id:
+        raise ValueError(f"السيريال '{serial_no}' ليس في مخزن إذن التسليم")
+    if serial["status"] != "in_stock":
+        raise ValueError(f"السيريال '{serial_no}' حالته '{serial['status']}'")
+    return serial["id"]
 
 
 def post_receipt_note(note_id, company_id=1, user_id=None):
@@ -1340,26 +1563,31 @@ def post_receipt_note(note_id, company_id=1, user_id=None):
             line_costs.append((l, item, cost, qty))
 
             if item["has_serial"]:
-                serials = _split_serials(l["serial_nos"])
-                if len(serials) != int(qty):
+                if not warehouse_id:
                     raise ValueError(
-                        f"السطر {idx}: السيريالات ({len(serials)}) ≠ الكمية ({int(qty)})"
+                        f"السطر {idx}: يجب تحديد مخزن إذن التسليم للصنف ذي السيريال"
+                    )
+                serials = _split_serials(l["serial_nos"])
+                if abs(qty - round(qty)) > 0.01:
+                    raise ValueError(
+                        f"السطر {idx}: كمية الصنف ذي السيريال يجب أن تكون عددًا صحيحًا"
+                    )
+                if len(serials) != int(round(qty)):
+                    raise ValueError(
+                        f"السطر {idx}: السيريالات ({len(serials)}) ≠ الكمية "
+                        f"({int(round(qty))})"
                     )
                 for sn in serials:
                     if sn in seen_serials:
                         raise ValueError(f"السطر {idx}: السيريال '{sn}' مكرر")
                     seen_serials.add(sn)
 
-                    cur.execute("""
-                        SELECT id, status FROM item_serials
-                        WHERE company_id=? AND serial_no=? AND is_deleted=0
-                    """, (company_id, sn))
-                    ser = cur.fetchone()
-                    if not ser:
-                        raise ValueError(f"السطر {idx}: السيريال '{sn}' غير موجود")
-                    if ser["status"] not in ("in_stock", "reserved"):
-                        raise ValueError(f"السطر {idx}: السيريال '{sn}' حالته '{ser['status']}'")
-                    serial_actions.append((ser["id"], sn, idx))
+                    try:
+                        serial_id = _validate_delivery_serial(
+                            cur, company_id, l["item_id"], warehouse_id, sn)
+                    except ValueError as exc:
+                        raise ValueError(f"السطر {idx}: {exc}") from exc
+                    serial_actions.append((serial_id, sn, idx, l["item_id"]))
 
         # ── 2. تنفيذ حركات المخزون ──
         total_cost = 0.0
@@ -1384,12 +1612,16 @@ def post_receipt_note(note_id, company_id=1, user_id=None):
                     conn=conn,
                 )
 
-        for ser_id, sn, line_idx in serial_actions:
+        for ser_id, sn, line_idx, item_id in serial_actions:
             cur.execute("""
                 UPDATE item_serials
                 SET status='sold', receipt_note_id=?, warehouse_id=?
-                WHERE id=? AND company_id=? AND status IN ('in_stock','reserved')
-            """, (note_id, warehouse_id, ser_id, company_id))
+                WHERE id=? AND company_id=? AND item_id=? AND warehouse_id=?
+                  AND status='in_stock'
+            """, (
+                note_id, warehouse_id, ser_id, company_id, item_id,
+                warehouse_id,
+            ))
             if cur.rowcount != 1:
                 raise RuntimeError(f"السطر {line_idx}: فشل تحديث السيريال '{sn}'")
 
@@ -1832,18 +2064,28 @@ def post_purchase_receipt(receipt_id, company_id=1):
         lines = cur.fetchall()
         if not lines:
             raise Exception("لا توجد سطور في الاستلام")
+        if not rcpt["warehouse_id"]:
+            raise Exception("استلام المشتريات بدون مخزن مستلم")
+        cur.execute(
+            "SELECT id FROM warehouses WHERE id=? AND company_id=?",
+            (rcpt["warehouse_id"], company_id),
+        )
+        if not cur.fetchone():
+            raise Exception("مخزن الاستلام غير موجود في الشركة")
 
         total_cost = 0.0
         _acc_amounts = {}
-        _default_inv_acc, _ = _get_account_or_fallback(cur, "inventory_account", None, company_id)
         for l in lines:
             qty = _d(l["quantity"])
             unit_cost = _d(l["unit_cost"])
-            if qty <= 0:
-                continue
+            if qty <= 0 or unit_cost < 0:
+                raise Exception("كمية أو تكلفة سطر الاستلام غير صالحة")
             line_cost = qty * unit_cost
             total_cost += line_cost
-            _line_acc = _resolve_inv_acc_for_line(cur, l["item_id"], company_id, _default_inv_acc)
+            _line_acc = _resolve_wh_inv_account(
+                cur, company_id, rcpt["warehouse_id"], l["item_id"])
+            if line_cost > 0.01 and not _line_acc:
+                raise Exception(f"حساب المخزون غير مضبوط للصنف {l['item_id']}")
             _acc_amounts[_line_acc] = _acc_amounts.get(_line_acc, 0.0) + line_cost
 
             apply_stock_move(
@@ -1854,32 +2096,53 @@ def post_purchase_receipt(receipt_id, company_id=1):
                 reference_id=receipt_id, reference_no=rcpt["receipt_no"],
                 move_date=rcpt["receipt_date"],
                 notes=f"استلام مشتريات {rcpt['receipt_no']}",
-                conn=conn,
+                conn=conn, create_je=False,
             )
 
-        # القيد: Dr. Inventory / Cr. GRNI
-        inv_acc, _ = _get_account_or_fallback(cur, "inventory_account", None, company_id)
-        grni_acc = get_mapping("grni_account", company_id)
-        if not grni_acc:
-            grni_acc = get_mapping("ap_account", company_id)
-        if not grni_acc:
-            raise Exception("grni_account أو ap_account غير موجود")
-
         desc = f"استلام مشتريات {rcpt['receipt_no']} - {rcpt['receipt_date']}"
-        # Get first valid analytic account from lines (if any)
-        analytic_id = None
-        cur.execute("SELECT analytic_account_id FROM purchase_receipt_lines WHERE receipt_id=? AND analytic_account_id IS NOT NULL LIMIT 1", (receipt_id,))
-        ar = cur.fetchone()
-        if ar: analytic_id = ar["analytic_account_id"]
-
-        # [Script 99] Journal Entry is handled by stock_engine
         entry_id = None
+        if total_cost > 0.01:
+            grni_acc = _resolve_wh_grni_account(
+                cur, company_id, rcpt["warehouse_id"])
+            if not grni_acc:
+                raise Exception("حساب GRNI / Stock Input غير مضبوط لمخزن الاستلام")
+            je_lines = [
+                {
+                    "account_id": account_id, "debit": amount, "credit": 0,
+                    "description": f"استلام مخزون - {rcpt['receipt_no']}",
+                }
+                for account_id, amount in _acc_amounts.items()
+                if account_id and amount > 0
+            ]
+            if not je_lines:
+                raise Exception("لا توجد حسابات مخزون صالحة لسطور الاستلام")
+            je_lines.append({
+                "account_id": grni_acc, "debit": 0, "credit": total_cost,
+                "description": f"GRNI - {rcpt['receipt_no']}",
+            })
+            entry_id = post_entry(
+                company_id=company_id, description=desc, lines=je_lines,
+                source_type="purchase_receipt", source_id=receipt_id,
+                entry_date=rcpt["receipt_date"], conn=conn,
+            )
+            cur.execute("""
+                UPDATE stock_moves SET journal_entry_id=?
+                WHERE company_id=? AND reference_type='purchase_receipt'
+                  AND reference_id=?
+            """, (entry_id, company_id, receipt_id))
 
         cur.execute("""
             UPDATE purchase_receipts
             SET status='posted', journal_entry_id=?
-            WHERE id=?
-        """, (entry_id, receipt_id))
+            WHERE id=? AND company_id=?
+        """, (entry_id, receipt_id, company_id))
+        if cur.rowcount != 1:
+            raise Exception("استلام المشتريات تغيّر أثناء الترحيل")
+
+        po_id = _purchase_order_id_for_receipt(cur, company_id, rcpt)
+        if po_id:
+            _update_purchase_order_quantities(
+                cur, company_id, po_id, lines, "qty_received")
 
         conn.commit()
         return entry_id
@@ -1957,14 +2220,13 @@ def post_production_component_issue(issue_id, company_id=1):
             if qty <= 0:
                 continue
             uc = _d(l["unit_cost"])
-            total_cost += qty * uc
             
             # [Script 105] Fetch Item Name for the description
             cur.execute("SELECT name FROM items WHERE id=?", (l["component_id"],))
             _itm_row = cur.fetchone()
             _itm_name = _itm_row["name"] if _itm_row else "خامة"
 
-            apply_stock_move(
+            allocated_cost = apply_stock_move(
                 company_id=company_id,
                 item_id=l["component_id"],
                 source_warehouse_id=wh_id,
@@ -1977,8 +2239,9 @@ def post_production_component_issue(issue_id, company_id=1):
                 reference_no=issue["issue_no"],
                 move_date=issue["issue_date"],
                 notes=f"صرف خامات: {_itm_name} - {issue['order_no']}",
-                conn=conn,
+                conn=conn, create_je=False,
             )
+            total_cost += _d(allocated_cost)
 
         if total_cost > 0.01:
             post_entry(
@@ -2048,6 +2311,21 @@ def post_production_finish_receipt(receipt_id, company_id=1):
         qty = _d(receipt["quantity"])
         if qty <= 0:
             raise Exception("الكمية غير صحيحة")
+        cur.execute("""
+            SELECT COUNT(*) AS check_count,
+                   COALESCE(SUM(qty_passed), 0) AS passed,
+                   COALESCE(SUM(qty_failed), 0) AS failed
+            FROM production_quality_checks
+            WHERE receipt_id=? AND company_id=? AND COALESCE(is_deleted,0)=0
+        """, (receipt_id, company_id))
+        qc = cur.fetchone()
+        if qc and qc["check_count"]:
+            from core.production_posting import _validate_quality_quantities
+            qty_passed = _d(qc["passed"])
+            qty_failed = _d(qc["failed"])
+            _validate_quality_quantities(qty, qty_passed, qty_failed)
+        else:
+            qty_passed, qty_failed = qty, 0.0
         total_cost = _d(receipt["total_cost"])
         unit_cost = (total_cost / qty) if qty > 0 else 0.0
 
@@ -2062,21 +2340,46 @@ def post_production_finish_receipt(receipt_id, company_id=1):
         if not wh_id:
             raise Exception("إيصال الاستلام بدون مخزن مستلم")
 
-        apply_stock_move(
-            company_id=company_id,
-            item_id=receipt["product_id"],
-            source_warehouse_id=None,
-            dest_warehouse_id=wh_id,
-            quantity=qty,
-            unit_cost=unit_cost,
-            move_type="in",
-            reference_type="production_finish",
-            reference_id=receipt_id,
-            reference_no=receipt["receipt_no"],
-            move_date=receipt["receipt_date"],
-            notes=f"استلام إنتاج - {receipt['order_no']}",
-            conn=conn,
-        )
+        if qty_passed > 0:
+            apply_stock_move(
+                company_id=company_id,
+                item_id=receipt["product_id"],
+                source_warehouse_id=None,
+                dest_warehouse_id=wh_id,
+                quantity=qty_passed,
+                unit_cost=unit_cost,
+                move_type="in",
+                reference_type="production_finish",
+                reference_id=receipt_id,
+                reference_no=receipt["receipt_no"],
+                move_date=receipt["receipt_date"],
+                notes=f"استلام إنتاج ناجح - {receipt['order_no']}",
+                conn=conn, create_je=False,
+            )
+        if qty_failed > 0:
+            cur.execute("""
+                SELECT id FROM warehouses
+                WHERE company_id=? AND is_deleted=0 AND is_active=1
+                  AND warehouse_type='rejection'
+                LIMIT 1
+            """, (company_id,))
+            rejection_warehouse = cur.fetchone()
+            rejection_wh_id = rejection_warehouse["id"] if rejection_warehouse else wh_id
+            apply_stock_move(
+                company_id=company_id,
+                item_id=receipt["product_id"],
+                source_warehouse_id=None,
+                dest_warehouse_id=rejection_wh_id,
+                quantity=qty_failed,
+                unit_cost=unit_cost,
+                move_type="in",
+                reference_type="production_finish",
+                reference_id=receipt_id,
+                reference_no=receipt["receipt_no"],
+                move_date=receipt["receipt_date"],
+                notes=f"استلام إنتاج مرفوض - {receipt['order_no']}",
+                conn=conn, create_je=False,
+            )
 
         if total_cost > 0.01:
             post_entry(
@@ -2132,7 +2435,10 @@ def post_opening_balance(balance_id, company_id=1):
     conn = get_conn()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT * FROM opening_balances WHERE id=?", (balance_id,))
+        cur.execute(
+            "SELECT * FROM opening_balances WHERE id=? AND company_id=?",
+            (balance_id, company_id),
+        )
         ob = cur.fetchone()
         if not ob or ob["status"] == "posted":
             raise Exception("الرصيد غير موجود أو مرحّل مسبقاً")
@@ -2157,7 +2463,11 @@ def post_opening_balance(balance_id, company_id=1):
                 je_lines.append({"account_id": ob_acc, "debit": abs(diff), "credit": 0, "description": "فروق أرصدة افتتاحية"})
 
         entry_id = post_entry(company_id, "قيد أرصدة أول المدة", je_lines, "opening_balance", balance_id, ob["balance_date"], conn=conn)
-        cur.execute("UPDATE opening_balances SET status='posted', journal_entry_id=? WHERE id=?", (entry_id, balance_id))
+        cur.execute(
+            "UPDATE opening_balances SET status='posted', journal_entry_id=? "
+            "WHERE id=? AND company_id=?",
+            (entry_id, balance_id, company_id),
+        )
         conn.commit()
         return entry_id
     except Exception:
@@ -2168,11 +2478,49 @@ def post_opening_balance(balance_id, company_id=1):
 # FIXED ASSETS
 # ============================================================
 
+def _asset_depreciation_amount(asset, months):
+    months = int(months)
+    if months < 1:
+        raise ValueError("عدد أشهر الإهلاك يجب أن يكون موجباً")
+
+    purchase_value = _d(asset["purchase_value"])
+    salvage_value = _d(asset["salvage_value"])
+    useful_life = int(_d(asset["useful_life_months"]))
+    total_depreciated = _d(asset["total_depreciated"])
+    depreciable_value = max(purchase_value - salvage_value, 0.0)
+    remaining = max(depreciable_value - total_depreciated, 0.0)
+    if useful_life <= 0:
+        raise ValueError("العمر الإنتاجي للأصل يجب أن يكون أكبر من صفر")
+    if remaining <= 0.01:
+        return 0.0
+
+    method = (asset["depreciation_method"] or "linear").strip().lower()
+    if method == "linear":
+        amount = depreciable_value / useful_life * months
+    elif method == "declining":
+        factor = _d(asset["declining_factor"])
+        monthly_rate = factor / useful_life
+        if factor <= 0 or monthly_rate >= 1:
+            raise ValueError("معامل التناقص يجب أن يكون موجباً وأقل من العمر الإنتاجي بالأشهر")
+        current_depreciable_book = max(
+            purchase_value - total_depreciated - salvage_value, 0.0)
+        amount = current_depreciable_book * (
+            1 - (1 - monthly_rate) ** months)
+    else:
+        raise ValueError(f"طريقة الإهلاك غير مدعومة: {method}")
+
+    return min(max(amount, 0.0), remaining)
+
+
 def post_asset_depreciation(asset_id, company_id=1, months_to_post=1):
     from datetime import datetime
     conn = get_conn(); cur = conn.cursor()
     try:
-        cur.execute("SELECT * FROM fixed_assets WHERE id=?", (asset_id,))
+        cur.execute(
+            "SELECT * FROM fixed_assets "
+            "WHERE id=? AND company_id=? AND state='open' AND is_deleted=0",
+            (asset_id, company_id),
+        )
         asset = cur.fetchone()
         if not asset: raise Exception("الأصل غير موجود")
         
@@ -2185,7 +2533,9 @@ def post_asset_depreciation(asset_id, company_id=1, months_to_post=1):
         if cur.fetchone():
             return 0 # تم إهلاكه بالفعل هذا الشهر
             
-        amount = _d(asset["purchase_value"]) / max(1, _d(asset["useful_life_months"]))
+        amount = _asset_depreciation_amount(asset, months_to_post)
+        if amount <= 0.01:
+            return 0
         exp_acc = asset["account_expense_id"] or get_mapping("depreciation_account", company_id)
         dep_acc = asset["account_depreciation_id"] or get_mapping("accumulated_dep_account", company_id)
         
@@ -2211,8 +2561,11 @@ def post_asset_depreciation(asset_id, company_id=1, months_to_post=1):
         """, (company_id, asset_id, entry_date, amount, new_total_dep, new_book_value, entry_id))
 
         # تحديث الأصل
-        cur.execute("UPDATE fixed_assets SET total_depreciated=?, current_book_value=?, last_depreciation_date=? WHERE id=?", 
-                    (new_total_dep, new_book_value, entry_date, asset_id))
+        cur.execute(
+            "UPDATE fixed_assets SET total_depreciated=?, current_book_value=?, "
+            "last_depreciation_date=? WHERE id=? AND company_id=?",
+            (new_total_dep, new_book_value, entry_date, asset_id, company_id),
+        )
         
         conn.commit()
         return 1
@@ -2237,12 +2590,22 @@ def run_monthly_depreciation(company_id=1):
 def post_asset_disposal(disposal_id, company_id=1):
     conn = get_conn(); cur = conn.cursor()
     try:
-        cur.execute("SELECT * FROM asset_disposal WHERE id=?", (disposal_id,))
+        cur.execute(
+            "SELECT * FROM asset_disposal WHERE id=? AND company_id=?",
+            (disposal_id, company_id),
+        )
         disp = cur.fetchone()
-        if not disp or disp["journal_entry_id"]: return
+        if not disp:
+            raise Exception("عملية التخلص من الأصل غير موجودة")
+        if disp["journal_entry_id"]: return
         
-        cur.execute("SELECT * FROM fixed_assets WHERE id=?", (disp["asset_id"],))
+        cur.execute(
+            "SELECT * FROM fixed_assets WHERE id=? AND company_id=?",
+            (disp["asset_id"], company_id),
+        )
         asset = cur.fetchone()
+        if not asset:
+            raise Exception("الأصل المرتبط بعملية التخلص غير موجود")
         
         cash_acc = get_mapping("cash_account", company_id)
         dep_acc = asset["account_depreciation_id"] or get_mapping("accumulated_dep_account", company_id)
@@ -2262,8 +2625,14 @@ def post_asset_disposal(disposal_id, company_id=1):
                 lines.append({"account_id": gain_loss_acc, "debit": abs(disp["gain_loss"]), "credit": 0})
                 
         entry_id = post_entry(company_id, f"تخلص من أصل {asset['code']}", lines, "asset_disposal", disposal_id, disp["disposal_date"], conn=conn)
-        cur.execute("UPDATE asset_disposal SET journal_entry_id=? WHERE id=?", (entry_id, disposal_id))
-        cur.execute("UPDATE fixed_assets SET state='disposed' WHERE id=?", (asset["id"],))
+        cur.execute(
+            "UPDATE asset_disposal SET journal_entry_id=? WHERE id=? AND company_id=?",
+            (entry_id, disposal_id, company_id),
+        )
+        cur.execute(
+            "UPDATE fixed_assets SET state='disposed' WHERE id=? AND company_id=?",
+            (asset["id"], company_id),
+        )
         conn.commit()
         return entry_id
     except Exception:
@@ -2276,9 +2645,16 @@ def post_asset_disposal(disposal_id, company_id=1):
 def post_payroll(payroll_id, company_id=1):
     conn = get_conn(); cur = conn.cursor()
     try:
-        cur.execute("SELECT p.*, e.name FROM payroll p JOIN employees e ON p.employee_id=e.id WHERE p.id=?", (payroll_id,))
+        cur.execute(
+            "SELECT p.*, e.name FROM payroll p "
+            "JOIN employees e ON p.employee_id=e.id "
+            "WHERE p.id=? AND p.company_id=?",
+            (payroll_id, company_id),
+        )
         pr = cur.fetchone()
-        if not pr or pr["status"] == "posted": return
+        if not pr:
+            raise Exception("مسير الرواتب غير موجود")
+        if pr["status"] == "posted": return
         
         salary_acc = get_mapping("salaries_account", company_id)
         pay_acc = get_mapping("salary_payable_account", company_id)
@@ -2295,7 +2671,10 @@ def post_payroll(payroll_id, company_id=1):
             lines.append({"account_id": get_mapping("salary_payable_account", company_id), "debit": 0, "credit": pr["insurance_amount"], "description": "تأمينات"})
             
         entry_id = post_entry(company_id, f"راتب {pr['payroll_month']}", lines, "payroll", payroll_id, _today(), conn=conn)
-        cur.execute("UPDATE payroll SET status='posted' WHERE id=?", (payroll_id,))
+        cur.execute(
+            "UPDATE payroll SET status='posted' WHERE id=? AND company_id=?",
+            (payroll_id, company_id),
+        )
         conn.commit()
         return entry_id
     except Exception:
@@ -2308,7 +2687,10 @@ def post_payroll(payroll_id, company_id=1):
 def post_maintenance_spare_part(part_id, company_id=1):
     conn = get_conn(); cur = conn.cursor()
     try:
-        cur.execute("SELECT * FROM maintenance_spare_parts WHERE id=?", (part_id,))
+        cur.execute(
+            "SELECT * FROM maintenance_spare_parts WHERE id=? AND company_id=?",
+            (part_id, company_id),
+        )
         part = cur.fetchone()
         if not part or part["status"] == "posted": return
         
@@ -2324,7 +2706,11 @@ def post_maintenance_spare_part(part_id, company_id=1):
         else:
             entry_id = None
             
-        cur.execute("UPDATE maintenance_spare_parts SET status='posted' WHERE id=?", (part_id,))
+        cur.execute(
+            "UPDATE maintenance_spare_parts SET status='posted' "
+            "WHERE id=? AND company_id=?",
+            (part_id, company_id),
+        )
         conn.commit()
         return entry_id
     except Exception:
@@ -2371,20 +2757,24 @@ def auto_post_depreciation(company_id=1):
             # Idempotency: skip if already posted this month
             cur.execute(
                 "SELECT id FROM depreciation_history "
-                "WHERE asset_id=? AND strftime('%Y-%m', depreciation_date)=?",
-                (asset["id"], current_month_str),
+                "WHERE asset_id=? AND company_id=? "
+                "AND strftime('%Y-%m', depreciation_date)=?",
+                (asset["id"], company_id, current_month_str),
             )
             if cur.fetchone():
                 continue
 
             start_date_str = asset["last_depreciation_date"] or asset["depreciation_start_date"]
             if not start_date_str:
-                continue
+                raise ValueError(
+                    f"تاريخ بدء الإهلاك غير محدد للأصل {asset['code']}")
 
             try:
                 start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
             except ValueError:
-                continue
+                raise ValueError(
+                    f"تاريخ بدء الإهلاك غير صالح للأصل {asset['code']}: "
+                    f"{start_date_str}")
 
             months_diff = (
                 (today.year - start_date.year) * 12
@@ -2394,23 +2784,8 @@ def auto_post_depreciation(company_id=1):
                 continue
 
             purchase_val = _d(asset["purchase_value"])
-            salvage = _d(asset["salvage_value"])
-            life = int(asset["useful_life_months"] or 60)
-            if life <= 0:
-                life = 60
-
-            depreciable = purchase_val - salvage
-            if depreciable <= 0.01:
-                continue
-
-            monthly_dep = depreciable / life
             total_so_far = _d(asset["total_depreciated"])
-            remaining = depreciable - total_so_far
-
-            if remaining <= 0.01:
-                continue
-
-            amount_to_post = min(monthly_dep * months_diff, remaining)
+            amount_to_post = _asset_depreciation_amount(asset, months_diff)
             if amount_to_post <= 0.01:
                 continue
 
@@ -2419,7 +2794,8 @@ def auto_post_depreciation(company_id=1):
             dep_acc = asset["account_depreciation_id"] or get_mapping(
                 "accumulated_dep_account", company_id)
             if not exp_acc or not dep_acc:
-                continue
+                raise ValueError(
+                    f"حسابات الإهلاك غير مكتملة للأصل {asset['code']}")
 
             entry_date = today.replace(day=1).strftime("%Y-%m-%d")
 
@@ -2454,8 +2830,8 @@ def auto_post_depreciation(company_id=1):
             cur.execute(
                 "UPDATE fixed_assets "
                 "SET total_depreciated=?, current_book_value=?, "
-                "last_depreciation_date=? WHERE id=?",
-                (new_total, new_book, entry_date, asset["id"]),
+                "last_depreciation_date=? WHERE id=? AND company_id=?",
+                (new_total, new_book, entry_date, asset["id"], company_id),
             )
 
             posted_count += 1
@@ -2540,10 +2916,40 @@ def post_stock_picking(picking_id, company_id=1):
             raise Exception("Picking already done")
 
         code_type = pick["code_type"] or "internal"
+        if code_type not in ("incoming", "outgoing", "internal"):
+            raise Exception(f"Unsupported picking type: {code_type}")
+
+        if code_type in ("incoming", "outgoing", "internal"):
+            if not pick["warehouse_id"]:
+                raise Exception("Picking has no source or destination warehouse")
+            cur.execute(
+                "SELECT id FROM warehouses WHERE id=? AND company_id=?",
+                (pick["warehouse_id"], company_id),
+            )
+            if not cur.fetchone():
+                raise Exception("Picking warehouse does not belong to this company")
+
+        dest_wh = None
+        if code_type == "internal":
+            if not pick["dest_location_id"]:
+                raise Exception("Internal picking has no destination location")
+            cur.execute("""
+                SELECT w.id
+                FROM stock_locations sl
+                JOIN warehouses w ON w.id=sl.warehouse_id
+                WHERE sl.id=? AND w.company_id=?
+            """, (pick["dest_location_id"], company_id))
+            dest_row = cur.fetchone()
+            if not dest_row:
+                raise Exception("Destination location is missing or belongs to another company")
+            dest_wh = dest_row["id"]
+            if dest_wh == pick["warehouse_id"]:
+                raise Exception("Source and destination warehouses must differ")
 
         # Get move lines
         cur.execute("""
             SELECT sml.*, i.name AS item_name, i.code AS item_code,
+                   i.company_id AS item_company_id,
                    i.cost AS item_cost
             FROM stock_move_lines sml
             JOIN items i ON sml.item_id = i.id
@@ -2552,12 +2958,14 @@ def post_stock_picking(picking_id, company_id=1):
         move_lines = cur.fetchall()
         if not move_lines:
             raise Exception("No move lines")
+        if any(_d(ml["quantity"]) <= 0 for ml in move_lines):
+            raise Exception("Picking quantities must all be greater than zero")
+        if any(ml["item_company_id"] != company_id for ml in move_lines):
+            raise Exception("Picking contains an item from another company")
 
         # Apply stock moves
         for ml in move_lines:
             qty = _d(ml["quantity"])
-            if qty <= 0:
-                continue
             uc = _d(ml["item_cost"])
 
             if code_type == "incoming":
@@ -2589,39 +2997,19 @@ def post_stock_picking(picking_id, company_id=1):
                     conn=conn, create_je=False,
                 )
             else:  # internal
-                # Out from src
+                # Move within the company without consuming/recreating FIFO layers.
                 apply_stock_move(
                     company_id=company_id, item_id=ml["item_id"],
                     source_warehouse_id=pick["warehouse_id"],
-                    dest_warehouse_id=None,
+                    dest_warehouse_id=dest_wh,
                     quantity=qty, unit_cost=uc,
-                    move_type="out",
+                    move_type="transfer",
                     reference_type="stock_picking",
                     reference_id=picking_id,
                     reference_no=pick["name"],
                     move_date=pick["date_done"] or pick["scheduled_date"],
                     conn=conn, create_je=False,
                 )
-                # In to dest
-                cur.execute("""
-                    SELECT warehouse_id FROM stock_locations
-                    WHERE id=?
-                """, (pick["dest_location_id"],))
-                dest_row = cur.fetchone()
-                dest_wh = dest_row["warehouse_id"] if dest_row else None
-                if dest_wh:
-                    apply_stock_move(
-                        company_id=company_id, item_id=ml["item_id"],
-                        source_warehouse_id=None,
-                        dest_warehouse_id=dest_wh,
-                        quantity=qty, unit_cost=uc,
-                        move_type="in",
-                        reference_type="stock_picking",
-                        reference_id=picking_id,
-                        reference_no=pick["name"],
-                        move_date=pick["date_done"] or pick["scheduled_date"],
-                        conn=conn, create_je=False,
-                    )
 
         # Update state
         cur.execute("""
@@ -2634,28 +3022,32 @@ def post_stock_picking(picking_id, company_id=1):
         cur.execute("""
             UPDATE stock_moves SET picking_id=?
             WHERE reference_type='stock_picking' AND reference_id=?
-        """, (picking_id, picking_id))
+              AND company_id=?
+        """, (picking_id, picking_id, company_id))
+
+        # Create the entry on the same connection so stock and accounting
+        # either post together or roll back together.
+        if code_type == "incoming":
+            entry_id = _post_receipt_je(picking_id, company_id, conn=conn)
+        elif code_type == "outgoing":
+            entry_id = _post_delivery_je(picking_id, company_id, conn=conn)
+        else:
+            entry_id = _post_internal_je(picking_id, company_id, conn=conn)
 
         conn.commit()
-        conn.close()
-
-        # Post JE based on type
-        if code_type == "incoming":
-            return _post_receipt_je(picking_id, company_id)
-        elif code_type == "outgoing":
-            return _post_delivery_je(picking_id, company_id)
-        else:
-            return _post_internal_je(picking_id, company_id)
-
+        return entry_id
     except Exception:
         conn.rollback()
-        conn.close()
         raise
+    finally:
+        conn.close()
 
 
-def _post_receipt_je(picking_id, company_id):
+def _post_receipt_je(picking_id, company_id, conn=None):
     """Dr Inventory / Cr GRNI"""
-    conn = get_conn()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
     cur = conn.cursor()
     try:
         cur.execute("""
@@ -2667,9 +3059,10 @@ def _post_receipt_je(picking_id, company_id):
         pick = cur.fetchone()
 
         cur.execute("""
-            SELECT sm.item_id, sm.total_cost
+            SELECT sm.item_id, sm.total_cost, sm.move_type
             FROM stock_moves sm
             WHERE sm.picking_id=? AND sm.company_id=? AND sm.is_deleted=0
+              AND sm.move_type='in'
         """, (picking_id, company_id))
         moves = cur.fetchall()
 
@@ -2683,7 +3076,6 @@ def _post_receipt_je(picking_id, company_id):
                 total += _d(m["total_cost"])
 
         if total <= 0.01:
-            conn.close()
             return None
 
         grni = _resolve_wh_grni_account(cur, company_id, pick["warehouse_id"])
@@ -2716,18 +3108,23 @@ def _post_receipt_je(picking_id, company_id):
                     (entry_id, picking_id))
         cur.execute("UPDATE stock_moves SET journal_entry_id=? WHERE picking_id=?",
                     (entry_id, picking_id))
-        conn.commit()
+        if own_conn:
+            conn.commit()
         return entry_id
     except Exception:
-        conn.rollback()
+        if own_conn:
+            conn.rollback()
         raise
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
 
 
-def _post_delivery_je(picking_id, company_id):
+def _post_delivery_je(picking_id, company_id, conn=None):
     """Dr COGS / Cr Inventory"""
-    conn = get_conn()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
     cur = conn.cursor()
     try:
         cur.execute("""
@@ -2755,7 +3152,6 @@ def _post_delivery_je(picking_id, company_id):
                 total += _d(m["total_cost"])
 
         if total <= 0.01:
-            conn.close()
             return None
 
         cogs = _resolve_wh_cogs_account(cur, company_id, pick["warehouse_id"])
@@ -2787,18 +3183,23 @@ def _post_delivery_je(picking_id, company_id):
                     (entry_id, picking_id))
         cur.execute("UPDATE stock_moves SET journal_entry_id=? WHERE picking_id=?",
                     (entry_id, picking_id))
-        conn.commit()
+        if own_conn:
+            conn.commit()
         return entry_id
     except Exception:
-        conn.rollback()
+        if own_conn:
+            conn.rollback()
         raise
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
 
 
-def _post_internal_je(picking_id, company_id):
+def _post_internal_je(picking_id, company_id, conn=None):
     """Dr dest / Cr src (only if accounts differ)"""
-    conn = get_conn()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
     cur = conn.cursor()
     try:
         cur.execute("""
@@ -2813,6 +3214,7 @@ def _post_internal_je(picking_id, company_id):
             SELECT sm.item_id, sm.total_cost
             FROM stock_moves sm
             WHERE sm.picking_id=? AND sm.company_id=? AND sm.is_deleted=0
+              AND sm.move_type IN ('out', 'transfer')
         """, (picking_id, company_id))
         moves = cur.fetchall()
 
@@ -2825,25 +3227,32 @@ def _post_internal_je(picking_id, company_id):
             if r:
                 dest_wh = r["warehouse_id"]
 
-        je_lines = []
+        transfer_totals = {}
         for m in moves:
             src_acc = _resolve_wh_inv_account(cur, company_id,
                                               pick["warehouse_id"], m["item_id"])
             dest_acc = _resolve_wh_inv_account(cur, company_id,
                                                dest_wh, m["item_id"])
             amt = _d(m["total_cost"])
-            if src_acc != dest_acc and amt > 0.01:
-                je_lines.append({
-                    "account_id": dest_acc, "debit": amt, "credit": 0,
-                    "description": f"تحويل وارد - {pick['name']}"
-                })
-                je_lines.append({
-                    "account_id": src_acc, "debit": 0, "credit": amt,
-                    "description": f"تحويل صادر - {pick['name']}"
-                })
+            if amt <= 0.01 or src_acc == dest_acc:
+                continue
+            if not src_acc or not dest_acc:
+                raise Exception("Internal picking inventory account is not configured")
+            key = (src_acc, dest_acc)
+            transfer_totals[key] = transfer_totals.get(key, 0.0) + amt
+
+        je_lines = []
+        for (src_acc, dest_acc), amt in transfer_totals.items():
+            je_lines.append({
+                "account_id": dest_acc, "debit": amt, "credit": 0,
+                "description": f"تحويل وارد - {pick['name']}"
+            })
+            je_lines.append({
+                "account_id": src_acc, "debit": 0, "credit": amt,
+                "description": f"تحويل صادر - {pick['name']}"
+            })
 
         if not je_lines:
-            conn.close()
             return None
 
         entry_id = post_entry(
@@ -2858,17 +3267,26 @@ def _post_internal_je(picking_id, company_id):
 
         cur.execute("UPDATE stock_pickings SET journal_entry_id=? WHERE id=?",
                     (entry_id, picking_id))
-        conn.commit()
+        cur.execute("""
+            UPDATE stock_moves SET journal_entry_id=?
+            WHERE picking_id=? AND company_id=?
+        """, (entry_id, picking_id, company_id))
+        if own_conn:
+            conn.commit()
         return entry_id
     except Exception:
-        conn.rollback()
+        if own_conn:
+            conn.rollback()
         raise
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
 
 
 def post_inventory_adjustment(transaction_id, company_id=1):
     """Dr/Cr Inventory + Gain/Loss"""
+    from core.stock_engine import apply_stock_move
+
     conn = get_conn()
     cur = conn.cursor()
     try:
@@ -2886,17 +3304,39 @@ def post_inventory_adjustment(transaction_id, company_id=1):
         cur.execute("SELECT * FROM inventory_transaction_lines "
                     "WHERE transaction_id=?", (transaction_id,))
         lines = cur.fetchall()
+        if not lines:
+            raise Exception("Adjustment has no lines")
+        if not trans["warehouse_id"]:
+            raise Exception("Adjustment has no warehouse")
 
         gain_total = 0.0
         loss_total = 0.0
         inv_totals = {}
+        has_quantity = False
 
         for ln in lines:
             acc = _resolve_wh_inv_account(cur, company_id,
                                           trans["warehouse_id"], ln["item_id"])
             qty = _d(ln["quantity"])
             cost = _d(ln["unit_cost"])
-            amt = abs(qty) * cost
+            if abs(qty) > 0.000001:
+                has_quantity = True
+                actual_value = apply_stock_move(
+                    company_id=company_id, item_id=ln["item_id"],
+                    source_warehouse_id=trans["warehouse_id"] if qty < 0 else None,
+                    dest_warehouse_id=trans["warehouse_id"] if qty > 0 else None,
+                    quantity=abs(qty), unit_cost=cost,
+                    move_type="out" if qty < 0 else "in",
+                    reference_type="inventory_adjustment",
+                    reference_id=transaction_id,
+                    reference_no=trans["trans_no"],
+                    move_date=trans["trans_date"],
+                    notes=f"Inventory adjustment {trans['trans_no']}",
+                    conn=conn, create_je=False,
+                )
+                amt = _d(actual_value)
+            else:
+                amt = qty * cost
 
             if qty > 0:
                 gain_total += amt
@@ -2904,6 +3344,9 @@ def post_inventory_adjustment(transaction_id, company_id=1):
             else:
                 loss_total += amt
                 inv_totals[acc] = inv_totals.get(acc, 0.0) - amt
+
+        if not has_quantity:
+            raise Exception("Adjustment has no non-zero quantities")
 
         gain_acc = get_mapping("inventory_gain_account", company_id) or \
                    get_mapping("other_income_account", company_id)
@@ -2964,8 +3407,10 @@ def post_inventory_adjustment(transaction_id, company_id=1):
         )
 
         cur.execute("UPDATE inventory_transactions SET status='posted', "
-                    "journal_entry_id=? WHERE id=?",
-                    (entry_id, transaction_id))
+                    "journal_entry_id=? WHERE id=? AND company_id=?",
+                    (entry_id, transaction_id, company_id))
+        if cur.rowcount != 1:
+            raise Exception("Adjustment changed while being posted")
         conn.commit()
         return entry_id
     except Exception:
