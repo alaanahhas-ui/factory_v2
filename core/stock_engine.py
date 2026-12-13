@@ -26,6 +26,72 @@ def _today():
     return datetime.now().strftime("%Y-%m-%d")
 
 
+def _require_valuation_schema(cur):
+    cur.execute("PRAGMA table_info(stock_valuation_layer)")
+    columns = {row["name"] for row in cur.fetchall()}
+    required = {
+        "id", "company_id", "item_id", "stock_move_id", "quantity",
+        "unit_cost", "value", "remaining_qty", "remaining_value",
+        "description", "source_type", "source_id", "valuation_date",
+        "created_at",
+    }
+    missing = required - columns
+    if missing:
+        raise RuntimeError(
+            "FIFO valuation schema is missing columns "
+            f"{sorted(missing)}; run scripts/migrate_fifo_valuation.py "
+            "against a reviewed database copy first."
+        )
+
+
+def _fifo_value(cur, company_id, item_id, quantity, move_date, consume):
+    remaining = quantity
+    total_value = 0.0
+    cur.execute("""
+        SELECT id, remaining_qty, remaining_value
+        FROM stock_valuation_layer
+        WHERE company_id=? AND item_id=? AND remaining_qty > 0.000001
+          AND valuation_date<=?
+        ORDER BY valuation_date ASC, created_at ASC, id ASC
+    """, (company_id, item_id, move_date))
+    for layer in cur.fetchall():
+        if remaining <= 0.000001:
+            break
+        layer_qty = _d(layer["remaining_qty"])
+        layer_value = _d(layer["remaining_value"])
+        if layer_qty <= 0:
+            continue
+        if layer_value < -0.01:
+            raise ValueError(
+                f"قيمة طبقة FIFO سالبة للصنف {item_id} (layer={layer['id']})")
+
+        take = min(layer_qty, remaining)
+        if take >= layer_qty - 0.000001:
+            taken_value = layer_value
+            new_qty = 0.0
+            new_value = 0.0
+        else:
+            taken_value = layer_value * take / layer_qty
+            new_qty = layer_qty - take
+            new_value = layer_value - taken_value
+        if consume:
+            cur.execute("""
+                UPDATE stock_valuation_layer
+                SET remaining_qty=?, remaining_value=?
+                WHERE id=? AND company_id=?
+            """, (new_qty, new_value, layer["id"], company_id))
+        total_value += taken_value
+        remaining -= take
+
+    if remaining > 0.000001:
+        raise ValueError(
+            f"طبقات FIFO غير كافية للصنف {item_id}: "
+            f"النقص={remaining:.6f}. "
+            "راجع رصيد الافتتاح وشغّل ترحيل FIFO بعد مطابقته."
+        )
+    return total_value
+
+
 def apply_stock_move(
     company_id, item_id,
     source_warehouse_id, dest_warehouse_id,
@@ -53,7 +119,8 @@ def apply_stock_move(
     cur = conn.cursor()
 
     try:
-        # 1. تسجيل الحركة في stock_moves (History)
+        _require_valuation_schema(cur)
+        # 1. Register the move first so valuation layers can link to its exact row.
         cur.execute("""
             INSERT INTO stock_moves
             (company_id, item_id, warehouse_id, move_type, reference_type,
@@ -67,6 +134,7 @@ def apply_stock_move(
             quantity, unit_cost, quantity * unit_cost,
             move_date, notes,
         ))
+        stock_move_id = cur.lastrowid
 
         # 2. خصم من المصدر (لو موجود)
         if source_warehouse_id:
@@ -112,97 +180,116 @@ def apply_stock_move(
             WHERE id = ? AND company_id = ?
         """, (item_id, company_id, item_id, company_id))
 
-        # [VALUATION_LAYER_v1] تسجيل حركة في Valuation Layer
-        try:
-            total_value = quantity * unit_cost
-            # الحصول على id آخر stock_move المُدرج
-            cur.execute("SELECT MAX(id) AS m FROM stock_moves WHERE company_id=? AND item_id=?", (company_id, item_id))
-            _sm_row = cur.fetchone()
-            _sm_id = _sm_row["m"] if _sm_row else None
+        # 5. Apply FIFO to valued outflows. Production consumption at finish
+        # only removes material already reclassified to WIP at issue time.
+        total_value = quantity * unit_cost
+        consumes_fifo = (
+            move_type == "out" and reference_type != "production_consume"
+        ) or (
+            move_type == "transfer" and reference_type == "production_issue"
+        )
+        previews_fifo = (
+            move_type == "transfer" and reference_type == "stock_picking"
+        )
+        if move_type == "in" or consumes_fifo:
+            cur.execute("""
+                SELECT id FROM stock_moves
+                WHERE company_id=? AND item_id=? AND id<>? AND move_date>?
+                  AND (
+                    (move_type='out'
+                        AND COALESCE(reference_type,'')!='production_consume')
+                    OR (move_type='transfer'
+                        AND reference_type='production_issue')
+                  )
+                LIMIT 1
+            """, (company_id, item_id, stock_move_id, move_date))
+            if cur.fetchone():
+                raise ValueError(
+                    f"لا يمكن ترحيل حركة FIFO بتاريخ {move_date} للصنف {item_id} "
+                    "بعد حركات صرف أحدث؛ يلزم إعادة تقييم الحركات اللاحقة أولاً."
+                )
 
-            if move_type == "in":
-                cur.execute("""
-                    INSERT INTO stock_valuation_layer 
-                    (company_id, item_id, stock_move_id, quantity, unit_cost, value, 
-                     remaining_qty, remaining_value, description)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (company_id, item_id, _sm_id, quantity, unit_cost, total_value,
-                      quantity, total_value, notes or reference_no))
-            elif move_type == "out":
-                remaining_to_consume = quantity
-                cur.execute("""
-                    SELECT id, remaining_qty, remaining_value 
-                    FROM stock_valuation_layer 
-                    WHERE company_id=? AND item_id=? AND remaining_qty > 0
-                    ORDER BY created_at ASC
-                """, (company_id, item_id))
-                for layer in cur.fetchall():
-                    if remaining_to_consume <= 0:
-                        break
-                    consume = min(layer["remaining_qty"], remaining_to_consume)
-                    ratio = consume / layer["remaining_qty"] if layer["remaining_qty"] > 0 else 0
-                    new_remaining_val = layer["remaining_value"] * (1 - ratio)
-                    cur.execute("""
-                        UPDATE stock_valuation_layer 
-                        SET remaining_qty = remaining_qty - ?, 
-                            remaining_value = ? 
-                        WHERE id=?
-                    """, (consume, new_remaining_val, layer["id"]))
-                    remaining_to_consume -= consume
-        except Exception as _svl_err:
-            # لا نكسر apply_stock_move بسبب Valuation Layer
-            print(f"[VALUATION WARN] {_svl_err}")
+        if move_type == "in":
+            cur.execute("""
+                INSERT INTO stock_valuation_layer
+                (company_id, item_id, stock_move_id, quantity, unit_cost, value,
+                 remaining_qty, remaining_value, description, source_type, source_id,
+                 valuation_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'movement', ?, ?)
+            """, (
+                company_id, item_id, stock_move_id, quantity, unit_cost,
+                total_value, quantity, total_value, notes or reference_no,
+                stock_move_id, move_date,
+            ))
+        elif consumes_fifo:
+            total_value = _fifo_value(
+                cur, company_id, item_id, quantity, move_date, consume=True)
+            unit_cost = total_value / quantity
+            cur.execute("""
+                INSERT INTO stock_valuation_layer
+                (company_id, item_id, stock_move_id, quantity, unit_cost, value,
+                 remaining_qty, remaining_value, description, source_type, source_id,
+                 valuation_date)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, 'movement', ?, ?)
+            """, (
+                company_id, item_id, stock_move_id, -quantity, unit_cost,
+                -total_value, notes or reference_no, stock_move_id, move_date,
+            ))
+        elif previews_fifo:
+            total_value = _fifo_value(
+                cur, company_id, item_id, quantity, move_date, consume=False)
+            unit_cost = total_value / quantity
+
+        # Persist the cost selected by FIFO for audit and later journal creation.
+        cur.execute("""
+            UPDATE stock_moves SET unit_cost=?, total_cost=?
+            WHERE id=? AND company_id=?
+        """, (unit_cost, total_value, stock_move_id, company_id))
 
         # === PERPETUAL INVENTORY (AUTO JE) - Odoo 17 Correct Logic ===
         if create_je:
-            try:
-                from core.accounting_engine import post_entry, get_mapping
-                inv_acc = get_mapping("inventory_account", company_id)
-                cogs_acc = get_mapping("cogs_account", company_id)
-                wip_acc = get_mapping("wip_account", company_id)
-                grni_acc = get_mapping("grni_account", company_id) or get_mapping("stock_input_account", company_id)
-                
-                if move_type == 'in':
-                    dr_acc = inv_acc
-                    if reference_type == 'production_finish':
-                        cr_acc = wip_acc
-                    elif reference_type == 'sales_return':
-                        cr_acc = cogs_acc
-                    else:
-                        cr_acc = grni_acc
-                    
-                    if dr_acc and cr_acc and dr_acc != cr_acc:
-                        je_lines = [
-                            {"account_id": dr_acc, "debit": quantity * unit_cost, "credit": 0, "description": notes or reference_no},
-                            {"account_id": cr_acc, "debit": 0, "credit": quantity * unit_cost, "description": notes or reference_no}
-                        ]
-                        post_entry(company_id, f"مخزون - {reference_no}", je_lines, "stock_move", reference_id, move_date, conn=conn)
-                
-                elif move_type == 'out':
-                    if reference_type in ('sales_invoice', 'receipt_note'):
-                        dr_acc = cogs_acc
-                    elif reference_type == 'production_issue':
-                        dr_acc = wip_acc
-                    elif reference_type == 'purchase_return':
-                        dr_acc = grni_acc
-                    else:
-                        dr_acc = cogs_acc
-                        
-                    cr_acc = inv_acc
-                    
-                    if dr_acc and cr_acc and dr_acc != cr_acc:
-                        je_lines = [
-                            {"account_id": dr_acc, "debit": quantity * unit_cost, "credit": 0, "description": notes or reference_no},
-                            {"account_id": cr_acc, "debit": 0, "credit": quantity * unit_cost, "description": notes or reference_no}
-                        ]
-                        post_entry(company_id, f"مخزون - {reference_no}", je_lines, "stock_move", reference_id, move_date, conn=conn)
+            from core.accounting_engine import post_entry, get_mapping
+            inv_acc = get_mapping("inventory_account", company_id)
+            cogs_acc = get_mapping("cogs_account", company_id)
+            wip_acc = get_mapping("wip_account", company_id)
+            grni_acc = get_mapping("grni_account", company_id) or get_mapping("stock_input_account", company_id)
 
-            except Exception as e:
-                print(f"[STOCK JE ERROR] Failed to create JE for {reference_no}: {e}")
+            if move_type == 'in':
+                dr_acc = inv_acc
+                if reference_type == 'production_finish':
+                    cr_acc = wip_acc
+                elif reference_type == 'sales_return':
+                    cr_acc = cogs_acc
+                else:
+                    cr_acc = grni_acc
+            elif move_type == 'out':
+                if reference_type in ('sales_invoice', 'receipt_note'):
+                    dr_acc = cogs_acc
+                elif reference_type == 'production_issue':
+                    dr_acc = wip_acc
+                elif reference_type == 'purchase_return':
+                    dr_acc = grni_acc
+                else:
+                    dr_acc = cogs_acc
+                cr_acc = inv_acc
+            else:
+                dr_acc = cr_acc = None
+
+            if move_type in ('in', 'out'):
+                if not dr_acc or not cr_acc:
+                    raise Exception(
+                        f"Missing inventory journal mapping for {reference_type}"
+                    )
+                if dr_acc != cr_acc:
+                    je_lines = [
+                        {"account_id": dr_acc, "debit": total_value, "credit": 0, "description": notes or reference_no},
+                        {"account_id": cr_acc, "debit": 0, "credit": total_value, "description": notes or reference_no}
+                    ]
+                    post_entry(company_id, f"مخزون - {reference_no}", je_lines, "stock_move", reference_id, move_date, conn=conn)
 
         if own_conn:
             conn.commit()
-        return True
+        return total_value
 
     except Exception:
         if own_conn:

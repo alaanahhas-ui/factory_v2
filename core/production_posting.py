@@ -19,6 +19,55 @@ from core.db import get_conn
 EPS = 0.01
 
 
+def _validate_quality_quantities(receipt_qty, passed_qty, failed_qty):
+    if passed_qty < -EPS or failed_qty < -EPS:
+        raise ValueError("Quality quantities cannot be negative")
+    total = passed_qty + failed_qty
+    if abs(total - receipt_qty) > EPS:
+        raise ValueError(
+            f"Quality quantities ({total:.2f}) must equal receipt quantity "
+            f"({receipt_qty:.2f})"
+        )
+
+
+def _validate_production_serials(cur, company_id, receipt_id, item_id,
+                                 warehouse_id, passed_qty):
+    cur.execute("""
+        SELECT has_serial FROM items
+        WHERE id=? AND company_id=?
+    """, (item_id, company_id))
+    item = cur.fetchone()
+    if not item or not item["has_serial"]:
+        return []
+    rounded_qty = round(passed_qty)
+    if abs(passed_qty - rounded_qty) > EPS:
+        raise ValueError("Serialized finished quantity must be a whole number")
+
+    cur.execute("""
+        SELECT id, serial_no, warehouse_id
+        FROM item_serials
+        WHERE company_id=? AND item_id=? AND production_receipt_id=?
+          AND status='reserved' AND COALESCE(is_deleted,0)=0
+        ORDER BY id
+    """, (company_id, item_id, receipt_id))
+    serials = cur.fetchall()
+    if len(serials) != int(rounded_qty):
+        raise ValueError(
+            f"Production receipt requires {int(rounded_qty)} reserved serials; "
+            f"found {len(serials)}"
+        )
+    wrong_warehouse = [
+        row["serial_no"] for row in serials
+        if row["warehouse_id"] != warehouse_id
+    ]
+    if wrong_warehouse:
+        raise ValueError(
+            "Production serial warehouse does not match the finished-goods "
+            f"warehouse: {', '.join(wrong_warehouse)}"
+        )
+    return serials
+
+
 def _d(v):
     try:
         return float(v or 0)
@@ -150,13 +199,14 @@ def post_component_issue(issue_id, company_id=1, allow_over_issue=False):
                          ws.warehouse_id
             """, (company_id, comp, floor_id))
             left = qty
+            line_total_cost = 0.0
             for src in cur.fetchall():
                 if left <= EPS:
                     break
                 take = min(left, _d(src["quantity"]))
                 if take <= 0:
                     continue
-                apply_stock_move(
+                allocated_cost = apply_stock_move(
                     company_id=company_id, item_id=comp,
                     source_warehouse_id=src["warehouse_id"],
                     dest_warehouse_id=floor_id,
@@ -167,16 +217,18 @@ def post_component_issue(issue_id, company_id=1, allow_over_issue=False):
                     notes=f"صرف خامات: {comp_name} - {issue['order_no']}",
                     conn=conn, create_je=False, allow_overstock=allow_over_issue,
                 )
+                line_total_cost += _d(allocated_cost)
                 left -= take
             if left > EPS:
                 raise Exception(
                     f"الرصيد غير كافٍ للمكوّن {comp_name} (ناقص {left:.2f})")
 
-            total_cost += qty * uc
+            actual_unit_cost = line_total_cost / qty
+            total_cost += line_total_cost
             cur.execute("""
                 UPDATE production_component_issue_lines
                 SET unit_cost=?, total_cost=? WHERE id=?
-            """, (uc, qty * uc, l["id"]))
+            """, (actual_unit_cost, line_total_cost, l["id"]))
 
             # --- تحديث quantity_issued على سطور الأمر ---
             rest = qty
@@ -290,6 +342,24 @@ def post_finish_receipt(receipt_id, company_id=1, require_issue=True):
             raise Exception("إيصال الاستلام بدون مخزن مستلم")
         wip_acc, inv_acc = _accounts(company_id)
 
+        cur.execute("""
+            SELECT COUNT(*) AS check_count,
+                   COALESCE(SUM(qty_passed), 0) AS passed,
+                   COALESCE(SUM(qty_failed), 0) AS failed
+            FROM production_quality_checks
+            WHERE receipt_id=? AND company_id=? AND COALESCE(is_deleted,0)=0
+        """, (receipt_id, company_id))
+        qc_result = cur.fetchone()
+        if not qc_result or not qc_result["check_count"]:
+            qty_passed, qty_failed = qty, 0.0
+        else:
+            qty_passed = _d(qc_result["passed"])
+            qty_failed = _d(qc_result["failed"])
+            _validate_quality_quantities(qty, qty_passed, qty_failed)
+
+        serials_to_activate = _validate_production_serials(
+            cur, company_id, receipt_id, rc["product_id"], wh_id, qty_passed)
+
         # --- التكلفة الفعلية الكلية للأمر ---
         cur.execute("""
             SELECT COALESCE(SUM(total_cost),0) AS m
@@ -351,23 +421,6 @@ def post_finish_receipt(receipt_id, company_id=1, require_issue=True):
                                SET quantity_consumed = COALESCE(quantity_consumed,0)+?
                                WHERE id=?""", (take, p["id"]))
 
-        # --- التحقق من فحوصات الجودة للكميات المرفوضة ---
-        # حساب الكميات الناجحة والمرفوضة من فحوصات الجودة
-        cur.execute("""
-            SELECT COALESCE(SUM(qty_passed), 0) AS passed,
-                   COALESCE(SUM(qty_failed), 0) AS failed
-            FROM production_quality_checks
-            WHERE receipt_id=? AND company_id=? AND COALESCE(is_deleted,0)=0
-        """, (receipt_id, company_id))
-        qc_result = cur.fetchone()
-        qty_passed = _d(qc_result["passed"]) if qc_result else qty
-        qty_failed = _d(qc_result["failed"]) if qc_result else 0
-        
-        # إذا لم يكن هناك فحوصات، الكمية بالكامل ناجحة
-        if qty_passed == 0 and qty_failed == 0:
-            qty_passed = qty
-            qty_failed = 0
-        
         # --- دخول المنتج التام الناجح في مخزن المنتج التام ---
         if qty_passed > EPS:
             apply_stock_move(
@@ -380,6 +433,22 @@ def post_finish_receipt(receipt_id, company_id=1, require_issue=True):
                 notes=f"استلام إنتاج (ناجح) - {rc['order_no']}",
                 conn=conn, create_je=False,
             )
+        for serial in serials_to_activate:
+            cur.execute("""
+                UPDATE item_serials
+                SET status='in_stock', unit_cost=?
+                WHERE id=? AND company_id=? AND item_id=?
+                  AND production_receipt_id=?
+                  AND warehouse_id=? AND status='reserved'
+            """, (
+                unit_cost, serial["id"], company_id, rc["product_id"],
+                receipt_id, wh_id,
+            ))
+            if cur.rowcount != 1:
+                raise RuntimeError(
+                    f"Failed to activate production serial "
+                    f"'{serial['serial_no']}'"
+                )
         
         # --- دخول المنتج المرفوض في مخزن المرفوضات ---
         if qty_failed > EPS:

@@ -3968,8 +3968,14 @@ class FinishReceiptDialog(tk.Toplevel):
         p = cur.fetchone()
         if p: self.product_var.set("{} - {}".format(p["code"], p["name"]))
 
-        cur.execute("SELECT COUNT(*) as c FROM item_serials WHERE receipt_note_id=?", (rid,))
-        serials_count = cur.fetchone()["c"]
+        cur.execute("""
+            SELECT serial_no FROM item_serials
+            WHERE company_id=? AND item_id=? AND production_receipt_id=?
+              AND status='reserved' AND COALESCE(is_deleted,0)=0
+            ORDER BY id
+        """, (self.company_id, r["product_id"], rid))
+        self.serials = [row["serial_no"] for row in cur.fetchall()]
+        serials_count = len(self.serials)
         if hasattr(self, "btn_serials"):
             self.btn_serials.config(text=f"🔢 إدارة السيريالات ({serials_count})")
 
@@ -3999,10 +4005,28 @@ class FinishReceiptDialog(tk.Toplevel):
         po = cur.fetchone()
         cur.execute("SELECT code, has_serial FROM items WHERE id=?", (po["product_id"],))
         itm = cur.fetchone()
+        serial_qty = qty
+        if self.receipt_id:
+            cur.execute("""
+                SELECT COUNT(*) AS n,
+                       COALESCE(SUM(qty_passed),0) AS passed
+                FROM production_quality_checks
+                WHERE receipt_id=? AND company_id=?
+                  AND COALESCE(is_deleted,0)=0
+            """, (self.receipt_id, self.company_id))
+            qc = cur.fetchone()
+            if qc and qc["n"]:
+                serial_qty = float(qc["passed"] or 0)
         conn.close()
         if not itm or not itm["has_serial"]:
             return messagebox.showwarning("تنبيه", "هذا الصنف لا يتطلب سيريالات", parent=self)
-        ProductionSerialDialog(self, self.app, self.company_id, po["product_id"], itm["code"], qty, self._on_serials_saved)
+        if abs(serial_qty - round(serial_qty)) > 0.01:
+            return messagebox.showwarning(
+                "تنبيه", "كمية المنتج المقبول ذي السيريال يجب أن تكون عددًا صحيحًا",
+                parent=self)
+        ProductionSerialDialog(
+            self, self.app, self.company_id, po["product_id"], itm["code"],
+            int(round(serial_qty)), self._on_serials_saved, self.serials)
 
     def _on_serials_saved(self, serials):
         self.serials = serials
@@ -4112,6 +4136,41 @@ class FinishReceiptDialog(tk.Toplevel):
         r = cur.fetchone()
         if not r: conn.close(); messagebox.showerror("خطأ", "أمر الإنتاج غير موجود", parent=self); return
         product_id = r["product_id"]
+        cur.execute("SELECT has_serial FROM items WHERE id=? AND company_id=?",
+                    (product_id, self.company_id))
+        item = cur.fetchone()
+        if not item:
+            conn.close()
+            messagebox.showerror("خطأ", "الصنف غير موجود بالشركة الحالية", parent=self)
+            return
+
+        serial_qty = qty
+        if self.receipt_id:
+            cur.execute("""
+                SELECT COUNT(*) AS n,
+                       COALESCE(SUM(qty_passed),0) AS passed
+                FROM production_quality_checks
+                WHERE receipt_id=? AND company_id=?
+                  AND COALESCE(is_deleted,0)=0
+            """, (self.receipt_id, self.company_id))
+            qc = cur.fetchone()
+            if qc and qc["n"]:
+                serial_qty = float(qc["passed"] or 0)
+        if item["has_serial"]:
+            if abs(serial_qty - round(serial_qty)) > 0.01:
+                conn.close()
+                messagebox.showerror(
+                    "خطأ", "كمية المنتج المقبول ذي السيريال يجب أن تكون عددًا صحيحًا",
+                    parent=self)
+                return
+            if len(self.serials) != int(round(serial_qty)):
+                conn.close()
+                messagebox.showerror(
+                    "خطأ",
+                    f"عدد السيريالات ({len(self.serials)}) يجب أن يساوي "
+                    f"الكمية المقبولة ({int(round(serial_qty))})",
+                    parent=self)
+                return
 
         try:
             if self.receipt_id:
@@ -4125,13 +4184,18 @@ class FinishReceiptDialog(tk.Toplevel):
             _unit_cost = cost / qty if qty > 0 else 0
             cur.execute("INSERT INTO production_finish_receipt_lines (receipt_id, product_id, quantity, uom_id, unit_cost, total_cost, sequence, notes) VALUES (?,?,?,?,?,?,?,?)", (rid, product_id, qty, None, _unit_cost, cost, 1, ""))
 
-            if self.serials:
-    # حذف السيريالات القديمة أولاً (إذا كان تعديلاً)
-                if self.receipt_id:
-                   cur.execute("DELETE FROM item_serials WHERE company_id=? AND item_id=? AND warehouse_id=?", (self.company_id, product_id, wh_id))
-    # إدخال السيريالات الجديدة
-                for sn in self.serials:
-                    cur.execute("INSERT INTO item_serials (company_id, item_id, serial_no, warehouse_id, unit_cost, status) VALUES (?, ?, ?, ?, ?, 'in_stock')", (self.company_id, product_id, sn, wh_id, _unit_cost))
+            cur.execute("""
+                DELETE FROM item_serials
+                WHERE company_id=? AND item_id=? AND production_receipt_id=?
+                  AND status='reserved' AND COALESCE(is_deleted,0)=0
+            """, (self.company_id, product_id, rid))
+            for sn in self.serials:
+                cur.execute("""
+                    INSERT INTO item_serials
+                    (company_id, item_id, serial_no, warehouse_id, unit_cost,
+                     status, production_receipt_id)
+                    VALUES (?, ?, ?, ?, ?, 'reserved', ?)
+                """, (self.company_id, product_id, sn, wh_id, _unit_cost, rid))
 
             conn.commit(); conn.close()
 
@@ -4622,7 +4686,8 @@ class ReportsTab:
 # PRODUCTION SERIAL DIALOG (Added by Script 115)
 # ============================================================
 class ProductionSerialDialog(tk.Toplevel):
-    def __init__(self, parent, app, company_id, item_id, item_code, qty, on_save):
+    def __init__(self, parent, app, company_id, item_id, item_code, qty, on_save,
+                 initial_serials=None):
         super().__init__(parent)
         self.app = app
         self.company_id = company_id
@@ -4630,6 +4695,7 @@ class ProductionSerialDialog(tk.Toplevel):
         self.item_code = item_code
         self.qty = int(qty)
         self.on_save = on_save
+        self.initial_serials = set(initial_serials or [])
         
         self.title("توليد السيريالات التلقائي")
         self.geometry("500x450")
@@ -4637,8 +4703,9 @@ class ProductionSerialDialog(tk.Toplevel):
         self.grab_set()
         self.configure(bg=get_colors()["bg"])
         
-        self.serials = []
-        self._generate_defaults()
+        self.serials = list(initial_serials or [])
+        if len(self.serials) != self.qty:
+            self._generate_defaults()
         self._build()
         
     def _generate_defaults(self):
@@ -4692,12 +4759,14 @@ class ProductionSerialDialog(tk.Toplevel):
         
         if len(new_serials) != self.qty:
             return messagebox.showerror("خطأ", f"يجب إدخال {self.qty} سيريال. لقد أدخلت {len(new_serials)}", parent=self)
+        if len(set(new_serials)) != len(new_serials):
+            return messagebox.showerror("خطأ", "لا يمكن تكرار السيريال داخل الإيصال", parent=self)
             
         # Check for duplicates
         conn = get_conn(); cur = conn.cursor()
         for sn in new_serials:
             cur.execute("SELECT id FROM item_serials WHERE company_id=? AND serial_no=? AND is_deleted=0", (self.company_id, sn))
-            if cur.fetchone():
+            if cur.fetchone() and sn not in self.initial_serials:
                 conn.close()
                 return messagebox.showerror("خطأ", f"السيريال '{sn}' موجود بالفعل في النظام!", parent=self)
         conn.close()

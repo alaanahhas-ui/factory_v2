@@ -273,9 +273,18 @@ class ItemSerialsTab:
             return
         conn = get_conn()
         cur = conn.cursor()
-        cur.execute("SELECT status FROM item_serials WHERE id=?", (iid,))
+        cur.execute(
+            "SELECT status, production_receipt_id FROM item_serials WHERE id=?",
+            (iid,))
         r = cur.fetchone()
         conn.close()
+        if r and r["status"] == "reserved" and r["production_receipt_id"]:
+            messagebox.showwarning(
+                "تنبيه",
+                "هذا السيريال محجوز لإيصال إنتاج. عدّل الإيصال من مديول الإنتاج.",
+                parent=self.app,
+            )
+            return
         if r and r["status"] in ("sold", "delivered"):
             messagebox.showwarning(
                 "تنبيه",
@@ -292,10 +301,21 @@ class ItemSerialsTab:
             return
         conn = get_conn()
         cur = conn.cursor()
-        cur.execute("SELECT serial_no, status FROM item_serials WHERE id=?", (iid,))
+        cur.execute(
+            "SELECT serial_no, status, production_receipt_id "
+            "FROM item_serials WHERE id=?",
+            (iid,))
         r = cur.fetchone()
         if not r:
             conn.close()
+            return
+        if r["status"] == "reserved" and r["production_receipt_id"]:
+            conn.close()
+            messagebox.showwarning(
+                "تنبيه",
+                "هذا السيريال محجوز لإيصال إنتاج. عدّل الإيصال من مديول الإنتاج.",
+                parent=self.app,
+            )
             return
         if r["status"] in ("sold", "delivered"):
             conn.close()

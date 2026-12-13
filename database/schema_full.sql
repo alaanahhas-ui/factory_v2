@@ -335,6 +335,7 @@ CREATE TABLE IF NOT EXISTS item_serials (
     serial_no TEXT NOT NULL,
     status TEXT DEFAULT 'in_stock',  -- in_stock/sold/returned/scrap
     receipt_id INTEGER,
+    production_receipt_id INTEGER REFERENCES production_finish_receipts(id) ON DELETE SET NULL,
     invoice_id INTEGER,
     warehouse_id INTEGER,
     notes TEXT,

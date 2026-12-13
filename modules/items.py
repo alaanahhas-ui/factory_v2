@@ -227,6 +227,12 @@ class ItemDialog(tk.Toplevel):
         self.valuation_var = tk.StringVar()
         ttk.Combobox(f, textvariable=self.valuation_var, values=list(self.valuation_map.keys()), width=27, state="readonly").grid(row=r, column=3, sticky="w", padx=5, pady=5)
         r += 1
+        tk.Label(
+            f,
+            text="تنبيه: محرك المخزون يستهلك طبقات FIFO حاليًا؛ لا يطبّق المتوسط أو التكلفة المعيارية محاسبيًا.",
+            bg=c["bg"], fg="#9a6700", wraplength=900, justify="right",
+        ).grid(row=r, column=0, columnspan=4, sticky="e", padx=5, pady=(0, 8))
+        r += 1
 
         self.track_var = tk.IntVar(value=1)
         tk.Checkbutton(f, text="تتبع المخزون", variable=self.track_var, bg=c["bg"]).grid(row=r, column=0, sticky="w", padx=5, pady=5)
